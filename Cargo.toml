@@ -1,0 +1,39 @@
+[package]
+name = "atlas-ext"
+version = "26.1.0-a"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Read ext2, ext3 and ext4 volumes: extents and block maps, htree and casefold folders, inline data, extended attributes, metadata checksums and journal replay."
+repository = "https://github.com/05Narwhal/atlas-ext"
+documentation = "https://disk-atlas.julianloy.com/docs"
+readme = "README.md"
+keywords = ["ext4", "ext2", "filesystem", "linux", "parser"]
+categories = ["filesystem", "parser-implementations"]
+authors = ["Julian A. Loy"]
+
+[features]
+# Test volume builders and seed inputs, for crates that test against this one.
+# The fixture loader decompresses with zstd.
+test-util = ["dep:zstd"]
+
+[dependencies]
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+# The packed test images (`test-util` only).
+zstd = { version = "0.14", default-features = false, optional = true }
+
+[dev-dependencies]
+zstd = { version = "0.14", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "deny"
