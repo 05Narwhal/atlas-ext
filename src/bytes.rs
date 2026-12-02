@@ -33,7 +33,11 @@ pub(crate) fn limit(what: &'static str, limit: u64) -> Error {
 }
 
 pub(crate) fn overflow(field: &'static str) -> Error {
-    corrupt(STRUCTURE, Location::Unspecified, CorruptKind::Overflow { field })
+    corrupt(
+        STRUCTURE,
+        Location::Unspecified,
+        CorruptKind::Overflow { field },
+    )
 }
 
 /// A metadata checksum that does not match; `at` is a block, group or inode.

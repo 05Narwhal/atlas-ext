@@ -93,8 +93,12 @@ fn tea(buf: &mut [u32; 4], [a, b, c, d]: [u32; 4]) {
     let mut sum = 0u32;
     for _ in 0..16 {
         sum = sum.wrapping_add(0x9E37_79B9);
-        x = x.wrapping_add((y << 4).wrapping_add(a) ^ y.wrapping_add(sum) ^ (y >> 5).wrapping_add(b));
-        y = y.wrapping_add((x << 4).wrapping_add(c) ^ x.wrapping_add(sum) ^ (x >> 5).wrapping_add(d));
+        x = x.wrapping_add(
+            (y << 4).wrapping_add(a) ^ y.wrapping_add(sum) ^ (y >> 5).wrapping_add(b),
+        );
+        y = y.wrapping_add(
+            (x << 4).wrapping_add(c) ^ x.wrapping_add(sum) ^ (x >> 5).wrapping_add(d),
+        );
     }
     let [p, q, ..] = buf;
     *p = p.wrapping_add(x);
@@ -118,7 +122,11 @@ fn legacy(name: &[u8], unsigned: bool) -> u32 {
 /// does not compute (SipHash, used with encryption).
 pub(crate) fn hash(version: u8, seed: [u32; 4], name: &[u8]) -> Option<(u32, u32)> {
     let unsigned = version >= UNSIGNED;
-    let kind = if unsigned { version - UNSIGNED } else { version };
+    let kind = if unsigned {
+        version - UNSIGNED
+    } else {
+        version
+    };
     let mut buf = if seed == [0; 4] { DEFAULT_SEED } else { seed };
     let (major, minor) = match kind {
         LEGACY => (legacy(name, unsigned), 0),

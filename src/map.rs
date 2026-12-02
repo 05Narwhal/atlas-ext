@@ -182,7 +182,10 @@ fn block_map(vol: &Volume, inode: &Inode, at: u64) -> Result<Run> {
     for level in 0usize..3 {
         let covered = span.saturating_mul(per);
         if rest < covered {
-            let mut next = le32(&inode.block, 48usize.saturating_add(level.saturating_mul(4)))?;
+            let mut next = le32(
+                &inode.block,
+                48usize.saturating_add(level.saturating_mul(4)),
+            )?;
             let mut width = covered;
             loop {
                 if next == 0 {

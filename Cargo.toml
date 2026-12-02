@@ -23,6 +23,8 @@ atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
+# Content hashes in `examples/walk.rs` (the comparison with the kernel's view). MIT OR Apache-2.0.
+sha2 = "0.10"
 zstd = { version = "0.14", default-features = false }
 
 [lints.rust]

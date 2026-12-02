@@ -123,8 +123,7 @@ pub(crate) fn block(
                 && le16(&data, at.saturating_add(4))? == 12
                 && u8_at(&data, at.saturating_add(6))? == 0
                 && u8_at(&data, at.saturating_add(7))? == TAIL_TYPE;
-            if !tail
-                || crc32c(dir.seed, slice(&data, 0, at)?) != le32(&data, at.saturating_add(8))?
+            if !tail || crc32c(dir.seed, slice(&data, 0, at)?) != le32(&data, at.saturating_add(8))?
             {
                 return Err(bad_sum("ext directory block", u64::from(dir.number)));
             }
@@ -299,7 +298,9 @@ fn indexed(vol: &Volume, dir: &Inode, wanted: &Wanted<'_>) -> Result<Option<Opti
             }
         }
         for i in up.saturating_add(1)..path.len() {
-            let above = path.get(i.saturating_sub(1)).ok_or_else(|| other("htree path"))?;
+            let above = path
+                .get(i.saturating_sub(1))
+                .ok_or_else(|| other("htree path"))?;
             let next = above.entries.get(above.taken).map_or(0, |e| e.1);
             let data = required(vol, dir, next)?;
             let entries = index_entries(&data, 8)?;
@@ -316,10 +317,12 @@ pub(crate) fn find(vol: &Volume, dir: &Inode, name: &[u8]) -> Result<Option<u32>
         name,
         folded: dir.is(flags::CASEFOLD).then(|| fold(name)),
     };
-    if dir.is(flags::INDEX) && !dir.is(flags::INLINE_DATA) && !dir.is(flags::ENCRYPT) {
-        if let Some(found) = indexed(vol, dir, &wanted)? {
-            return Ok(found);
-        }
+    if dir.is(flags::INDEX)
+        && !dir.is(flags::INLINE_DATA)
+        && !dir.is(flags::ENCRYPT)
+        && let Some(found) = indexed(vol, dir, &wanted)?
+    {
+        return Ok(found);
     }
     let mut found = None;
     linear(vol, dir, |e| {

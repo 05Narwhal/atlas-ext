@@ -3,7 +3,8 @@
 
 use super::test_image::{BLOCK, FIRST_TABLE, INODE_SIZE, Item, LABEL, MTIME, build};
 use super::*;
-use atlas_fs_core::fs::{DirBatch, Timestamp};
+use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{DirBatch, JournalState, Timestamp};
 
 fn mounted(items: &[Item]) -> Ext {
     mount(Arc::new(MemSource::new(build(items)))).expect("mount")
@@ -248,4 +249,182 @@ fn damaged_metadata_never_panics() {
             }
         }
     }
+}
+
+use crate::casefold::fold;
+use crate::hash;
+use crate::test_image::{FIXTURES, fixture, pattern};
+
+fn open_fixture(name: &str) -> Ext {
+    mount(Arc::new(MemSource::new(fixture(name)))).expect(name)
+}
+
+fn at(fs: &Ext, path: &str) -> Option<NodeId> {
+    path.split('/')
+        .try_fold(fs.root(), |dir, name| fs.lookup(dir, name).unwrap())
+}
+
+fn content(fs: &Ext, path: &str) -> Vec<u8> {
+    let node = at(fs, path).unwrap_or_else(|| panic!("{path}"));
+    read_all(&*fs.open(node, Stream::Data).unwrap())
+}
+
+/// Vectors from `debugfs -R "dx_hash -h <alg> -s 8a440107-1115-4fca-bfe1-5d24248ef9ba <name>"`.
+#[test]
+fn name_hashes_match_debugfs() {
+    let seed = [0x0701_448a, 0xca4f_1511, 0x245d_e1bf, 0xbaf9_8e24];
+    let long = "0123456789abcdef0123456789abcdef0123456789";
+    let names = ["a", "hello.txt", "file-00042-xx", "Grüße", long];
+    let want: [(u8, [(u32, u32); 5]); 3] = [
+        (
+            hash::LEGACY,
+            [
+                (0xe74b_53e2, 0),
+                (0x65a0_5776, 0),
+                (0xcb3d_6142, 0),
+                (0x7bba_20ce, 0),
+                (0xf613_e2ec, 0),
+            ],
+        ),
+        (
+            hash::HALF_MD4,
+            [
+                (0x6d32_b356, 0xb4eb_9955),
+                (0xf973_ee44, 0xbe48_459f),
+                (0x238f_1f78, 0xfd4f_37e5),
+                (0xd742_ad58, 0xabaf_4f47),
+                (0x9fc4_d594, 0x4be2_834a),
+            ],
+        ),
+        (
+            hash::TEA,
+            [
+                (0x0791_c6c8, 0xe25c_37a8),
+                (0x5f88_61b8, 0x3ac2_2535),
+                (0x9744_f3e4, 0xdad4_65f3),
+                (0xb1bc_81b8, 0x6b35_f713),
+                (0x938a_5dae, 0x289b_cbdd),
+            ],
+        ),
+    ];
+    for (version, values) in want {
+        for (name, value) in names.iter().zip(values) {
+            assert_eq!(
+                hash::hash(version, seed, name.as_bytes()),
+                Some(value),
+                "{version} {name}"
+            );
+        }
+    }
+    // `dx_hash -c -e utf8`: the name is folded first (the same as for "strasse").
+    assert_eq!(
+        hash::hash(hash::HALF_MD4, seed, &fold("Straße".as_bytes())),
+        Some((0x68e3_eb94, 0x85dd_e1a6))
+    );
+}
+
+#[test]
+fn folding_matches_equivalent_spellings() {
+    assert_eq!(fold("Straße".as_bytes()), fold("STRASSE".as_bytes()));
+    assert_eq!(
+        fold("É\u{AD}tude".as_bytes()),
+        fold("e\u{301}TUDE".as_bytes())
+    );
+    assert_eq!(fold(b"\xff\xfeA"), b"\xff\xfeA");
+}
+
+#[test]
+fn kernel_made_volume_reads_back() {
+    let fs = open_fixture("clean");
+    assert_eq!(content(&fs, "tiny"), b"inline!");
+    assert_eq!(content(&fs, "medium"), pattern(120, 3));
+    assert_eq!(content(&fs, "dir/big"), pattern(40000, 1));
+    assert_eq!(content(&fs, "todir/big"), pattern(40000, 1));
+    let holes = content(&fs, "dir/holes");
+    assert_eq!(holes.len(), 39 * 8192 + 1024);
+    assert_eq!(holes[8192..9216], pattern(1024, 1));
+    assert!(holes[1024..8192].iter().all(|&b| b == 0));
+    let many = at(&fs, "many").unwrap();
+    assert_eq!(list(&fs, many).len(), 300);
+    for i in 0..300 {
+        assert!(
+            fs.lookup(many, &format!("entry-{i:04}")).unwrap().is_some(),
+            "{i}"
+        );
+    }
+    assert_eq!(fs.lookup(many, "entry-0300").unwrap(), None);
+    let slow = fs.metadata(at(&fs, "slow").unwrap()).unwrap();
+    assert_eq!(
+        slow.link_target.unwrap(),
+        format!("dir/{}big", "./".repeat(40))
+    );
+    let tiny = at(&fs, "tiny").unwrap();
+    assert_eq!(
+        fs.read_xattr(tiny, "user.note", 64).unwrap().unwrap(),
+        b"hello"
+    );
+    assert_eq!(fs.xattrs(tiny).unwrap().len(), 1);
+    let big = at(&fs, "dir/big").unwrap();
+    assert_eq!(
+        fs.read_xattr(big, "user.long", 4096).unwrap().unwrap(),
+        pattern(600, 9)
+    );
+    assert!(!fs.extents(big, Stream::Data).unwrap().is_empty());
+}
+
+#[test]
+fn unreplayed_journals_are_laid_over_the_volume() {
+    let mut magic = vec![0xc0, 0x3b, 0x39, 0x98];
+    magic.extend(pattern(2044, 7));
+    for name in ["dirty3", "dirty4"] {
+        let fs = open_fixture(name);
+        assert!(
+            matches!(
+                fs.info().journal,
+                Some(JournalState::Replayed {
+                    stopped_early: false,
+                    ..
+                })
+            ),
+            "{name}"
+        );
+        assert_eq!(content(&fs, "dir/kept"), pattern(3000, 5), "{name}");
+        assert_eq!(content(&fs, "dir/after"), b"after", "{name}");
+        assert_eq!(content(&fs, "dir/magic"), magic, "{name}");
+        assert_eq!(at(&fs, "many"), None, "{name}");
+    }
+    assert_eq!(content(&open_fixture("v2"), "file"), vec![b'A'; 1024]);
+}
+
+/// Metadata can be wrong anywhere: errors, never panics or hangs.
+#[test]
+fn flipped_bytes_never_panic() {
+    for name in FIXTURES {
+        let good = fixture(name);
+        let used: Vec<usize> = (0..good.len()).filter(|&i| good[i] != 0).collect();
+        for step in 0..200usize {
+            let mut bad = good.clone();
+            for k in 0..4 {
+                let i = used[(step * 7919 + k * 104_729) % used.len()];
+                bad[i] ^= 1 << ((step + k) % 8);
+            }
+            if let Ok(fs) = mount(Arc::new(MemSource::new(bad))) {
+                crate::fuzz_seeds::exercise(&fs);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_checksum_is_an_error() {
+    let tiny = at(&open_fixture("clean"), "tiny").unwrap();
+    let mut bad = fixture("clean");
+    // The content of an inline file is part of its inode.
+    let spot = bad
+        .windows(7)
+        .position(|w| w == b"inline!")
+        .expect("inline file");
+    bad[spot] ^= 1;
+    let fs = mount(Arc::new(MemSource::new(bad))).unwrap();
+    assert!(matches!(fs.metadata(tiny), Err(Error::Corrupt(_))));
 }

@@ -203,3 +203,39 @@ pub fn build(items: &[Item]) -> Vec<u8> {
     put16(gd, 16, 1);
     b.image
 }
+
+/// The packed images: made by `mke2fs` and filled by the Linux kernel (see
+/// `src/fixtures/README.md`).
+pub const FIXTURES: [&str; 4] = ["clean", "dirty3", "dirty4", "v2"];
+
+/// Unpacks a fixture: its length, then (offset, length, bytes) runs.
+pub fn fixture(name: &str) -> Vec<u8> {
+    let packed: &[u8] = match name {
+        "clean" => include_bytes!("fixtures/clean.zst"),
+        "dirty3" => include_bytes!("fixtures/dirty3.zst"),
+        "dirty4" => include_bytes!("fixtures/dirty4.zst"),
+        "v2" => include_bytes!("fixtures/v2.zst"),
+        other => panic!("no fixture {other}"),
+    };
+    let raw = zstd::decode_all(packed).expect("unpack fixture");
+    let number = |at: usize, n: usize| {
+        let mut b = [0u8; 8];
+        b[..n].copy_from_slice(&raw[at..at + n]);
+        u64::from_le_bytes(b) as usize
+    };
+    let mut out = vec![0u8; number(0, 8)];
+    let mut at = 8;
+    while at < raw.len() {
+        let (offset, len) = (number(at, 8), number(at + 8, 4));
+        out[offset..offset + len].copy_from_slice(&raw[at + 12..at + 12 + len]);
+        at += 12 + len;
+    }
+    out
+}
+
+/// The byte pattern the fixtures' files hold.
+pub fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(usize::from(seed))) as u8)
+        .collect()
+}

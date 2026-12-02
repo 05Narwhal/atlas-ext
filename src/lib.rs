@@ -269,7 +269,8 @@ impl Volume {
         if dir.is(flags::INLINE_DATA) {
             return le32(&dir.block, 0);
         }
-        let data = dir::block(self, dir, 0)?.ok_or_else(|| other("folder without a first block"))?;
+        let data =
+            dir::block(self, dir, 0)?.ok_or_else(|| other("folder without a first block"))?;
         let mut at = 0;
         while let Some(e) = dir::next_entry(self, &data, &mut at)? {
             if e.name == b".." {
@@ -511,6 +512,12 @@ fn recover(vol: &Volume) -> Result<Option<(Volume, JournalState, usize)>> {
 }
 
 impl Ext {
+    /// The read-only-compatible feature bits this crate does not know. A
+    /// volume with any of them reads normally and must not be written.
+    pub fn unknown_write_features(&self) -> u32 {
+        self.inner.vol.sb.ro_compat & !ro_compat::KNOWN
+    }
+
     /// Blocks the in-memory journal replay laid over the volume.
     pub fn replayed_blocks(&self) -> usize {
         self.replayed
@@ -521,9 +528,10 @@ impl Ext {
     pub fn orphans(&self) -> Result<Vec<u64>> {
         let vol = &self.inner.vol;
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut next = vol.sb.last_orphan;
         while next != 0 {
-            if out.len() >= MAX_ORPHANS || out.contains(&u64::from(next)) {
+            if out.len() >= MAX_ORPHANS || !seen.insert(next) {
                 return Err(limit("orphan list", MAX_ORPHANS as u64));
             }
             out.push(u64::from(next));
@@ -543,9 +551,10 @@ impl Ext {
                 let listed = data
                     .get(..slots)
                     .unwrap_or_default()
-                    .chunks_exact(4)
-                    .filter_map(|c| c.try_into().ok())
-                    .map(u32::from_le_bytes)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
                     .filter(|&n| n != 0)
                     .map(u64::from);
                 out.extend(listed.take(MAX_ORPHANS.saturating_sub(out.len())));
@@ -825,8 +834,8 @@ impl FileSystem for Ext {
             .blocks
             .saturating_sub(sb.first_data_block)
             .div_ceil(ratio);
-        let buckets = to_usize((buckets.clamp(1, MAX_ALLOCATION_BUCKETS) as u64).min(clusters))?
-            .max(1);
+        let buckets =
+            to_usize((buckets.clamp(1, MAX_ALLOCATION_BUCKETS) as u64).min(clusters))?.max(1);
         let width = clusters.div_ceil(buckets as u64).max(1);
         let mut used = vec![0u64; buckets];
         let per = u64::from(sb.clusters_per_group);
@@ -840,7 +849,8 @@ impl FileSystem for Ext {
             }
             let bitmap = vol.block(group.block_bitmap)?;
             if sb.metadata_csum() {
-                let mut c = crc::crc32c(sb.csum_seed, bytes::slice(&bitmap, 0, to_usize(per / 8)?)?);
+                let mut c =
+                    crc::crc32c(sb.csum_seed, bytes::slice(&bitmap, 0, to_usize(per / 8)?)?);
                 if sb.desc_size < 64 {
                     c &= 0xFFFF;
                 }
@@ -853,9 +863,7 @@ impl FileSystem for Ext {
                     continue;
                 }
                 for bit in 0..8u32 {
-                    let n = (i as u64)
-                        .saturating_mul(8)
-                        .saturating_add(u64::from(bit));
+                    let n = (i as u64).saturating_mul(8).saturating_add(u64::from(bit));
                     if n < count && byte & 1u8.wrapping_shl(bit) != 0 {
                         let slot = to_usize(base.saturating_add(n) / width)?;
                         if let Some(u) = used.get_mut(slot) {

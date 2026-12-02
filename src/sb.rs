@@ -15,7 +15,6 @@ const MAGIC: u16 = 0xEF53;
 pub(crate) mod compat {
     pub const HAS_JOURNAL: u32 = 0x4;
     pub const SPARSE_SUPER2: u32 = 0x200;
-    pub const FAST_COMMIT: u32 = 0x400;
     pub const ORPHAN_FILE: u32 = 0x1000;
 }
 
@@ -113,7 +112,6 @@ pub(crate) struct Superblock {
     pub unsigned_hash: bool,
     /// The seed every metadata checksum starts from.
     pub csum_seed: u32,
-    pub encoding: u16,
 }
 
 impl Superblock {
@@ -186,7 +184,10 @@ impl Superblock {
         let inodes_per_group = le32(raw, 0x28)?;
         let bits_per_block = block_size.saturating_mul(8);
         if clusters_per_group == 0 || clusters_per_group > bits_per_block {
-            return Err(invalid("s_clusters_per_group", u64::from(clusters_per_group)));
+            return Err(invalid(
+                "s_clusters_per_group",
+                u64::from(clusters_per_group),
+            ));
         }
         let cluster_ratio = if ro & ro_compat::BIGALLOC != 0 {
             let log_cluster = le32(raw, 0x1C)?;
@@ -241,6 +242,11 @@ impl Superblock {
         {
             return Err(invalid("s_inodes_count", u64::from(inodes)));
         }
+        // Names in casefold folders are compared by the Unicode 12.1 rules, the
+        // only encoding ext4 defines.
+        if incompat & incompat::CASEFOLD != 0 && le16(raw, 0x27C)? != 1 {
+            return Err(invalid("s_encoding", u64::from(le16(raw, 0x27C)?)));
+        }
         let uuid: [u8; 16] = take(raw, 0x68)?;
         let csum_seed = if incompat & incompat::CSUM_SEED != 0 {
             le32(raw, 0x270)?
@@ -277,7 +283,6 @@ impl Superblock {
             hash_seed,
             unsigned_hash: le32(raw, 0x160)? & 0x2 != 0,
             csum_seed,
-            encoding: le16(raw, 0x27C)?,
         })
     }
 
@@ -315,18 +320,23 @@ impl Superblock {
         }
         let per = u64::from(self.block_size / self.desc_size);
         let index = group / per;
-        let block = if self.has_incompat(incompat::META_BG) && index >= u64::from(self.first_meta_bg)
-        {
-            let first = index
-                .checked_mul(per)
-                .ok_or_else(|| overflow("group number"))?;
-            self.group_first_block(first)?
-                .saturating_add(u64::from(self.has_super(first)))
-        } else {
-            self.first_data_block.saturating_add(1).saturating_add(index)
-        };
+        let block =
+            if self.has_incompat(incompat::META_BG) && index >= u64::from(self.first_meta_bg) {
+                let first = index
+                    .checked_mul(per)
+                    .ok_or_else(|| overflow("group number"))?;
+                self.group_first_block(first)?
+                    .saturating_add(u64::from(self.has_super(first)))
+            } else {
+                self.first_data_block
+                    .saturating_add(1)
+                    .saturating_add(index)
+            };
         let offset = (group % per).saturating_mul(u64::from(self.desc_size));
-        Ok((block, usize::try_from(offset).map_err(|_| overflow("group"))?))
+        Ok((
+            block,
+            usize::try_from(offset).map_err(|_| overflow("group"))?,
+        ))
     }
 }
 

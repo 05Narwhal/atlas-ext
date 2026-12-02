@@ -1,16 +1,75 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Seed inputs for ext fuzz targets.
+//! Seed inputs for ext fuzz targets, and the walk they run.
 
+use std::collections::HashSet;
+#[cfg(test)]
 use std::sync::Arc;
 
-use crate::test_image::{Item, build};
-use atlas_fs_core::fs::FileSystem;
+use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NodeId, NodeKind, Stream};
+#[cfg(test)]
 use atlas_fs_core::io::block::MemSource;
 
-/// The largest input the fuzz run accepts (`-max_len=1048576`).
-const MAX_SEED: usize = 1 << 20;
+use crate::Ext;
+use crate::test_image::{FIXTURES, Item, build, fixture};
+
+/// Entries one walk visits at most.
+const MAX_VISITS: usize = 600;
+
+/// Reads everything a user can reach: listings, lookups, metadata,
+/// attributes, content, extents, the allocation map and the orphan list.
+/// Every call may fail; none may panic or run on without end.
+pub fn exercise(fs: &Ext) {
+    let _ = fs.allocation_map(64);
+    let _ = fs.orphans();
+    let mut folders = vec![fs.root()];
+    let mut seen = HashSet::new();
+    let mut visits = 0;
+    while let Some(dir) = folders.pop() {
+        if !seen.insert(dir) {
+            continue;
+        }
+        let Ok(mut stream) = fs.read_dir(dir) else {
+            continue;
+        };
+        let mut batch = DirBatch::new();
+        let mut rounds = 0;
+        while rounds < 64 && matches!(stream.next_batch(&mut batch, 64), Ok(DirProgress::More)) {
+            rounds += 1;
+        }
+        let rows: Vec<(NodeId, String, NodeKind)> = batch
+            .iter()
+            .map(|e| (e.node, e.name.to_owned(), e.kind))
+            .collect();
+        let _ = fs.lookup(dir, "no such name");
+        for (node, name, kind) in rows {
+            visits += 1;
+            if visits > MAX_VISITS {
+                return;
+            }
+            let _ = fs.lookup(dir, &name);
+            let _ = fs.metadata(node);
+            for attr in fs.xattrs(node).unwrap_or_default() {
+                let _ = fs.read_xattr(node, &attr.name, 1 << 16);
+            }
+            if kind == NodeKind::Directory {
+                folders.push(node);
+                continue;
+            }
+            let _ = fs.extents(node, Stream::Data);
+            if let Ok(source) = fs.open(node, Stream::Data) {
+                let mut buf = vec![0u8; source.len().min(1 << 16) as usize];
+                let _ = source.read_at(0, &mut buf);
+                let _ = source.read_at(source.len() - buf.len() as u64, &mut buf);
+            }
+        }
+    }
+}
+
+/// The largest input a fuzz run accepts (`-max_len=4194304`).
+#[cfg(test)]
+const MAX_SEED: usize = 4 << 20;
 
 fn tree() -> Vec<Item> {
     vec![
@@ -22,7 +81,9 @@ fn tree() -> Vec<Item> {
 }
 
 pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
-    vec![("ext-small", build(&tree())), ("ext-empty", build(&[]))]
+    let mut out = vec![("ext-small", build(&tree())), ("ext-empty", build(&[]))];
+    out.extend(FIXTURES.map(|name| (name, fixture(name))));
+    out
 }
 
 /// Every seed fits the run's input limit, mounts and lists its root.
@@ -33,5 +94,18 @@ fn mount_seeds_are_valid_and_small() {
         let volume =
             crate::mount(Arc::new(MemSource::new(image))).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(volume.read_dir(volume.root()).is_ok(), "{name}");
+    }
+}
+
+#[test]
+#[ignore = "writes files; run before fuzzing"]
+fn write_crate_fuzz_seeds() {
+    let Some(root) = std::env::var_os("ATLAS_FUZZ_SEEDS") else {
+        return;
+    };
+    let root = std::path::Path::new(&root);
+    std::fs::create_dir_all(root).expect("create seed directory");
+    for (name, image) in volumes() {
+        std::fs::write(root.join(name), image).expect("write seed");
     }
 }

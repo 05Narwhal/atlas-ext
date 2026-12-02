@@ -36,6 +36,8 @@ const LAST: u32 = 0x8;
 
 /// Longest journal replayed, in blocks (1 GiB of 4 KiB blocks is 256 Ki).
 const MAX_BLOCKS: u32 = 1 << 22;
+/// Most revoked blocks remembered.
+const MAX_REVOKES: usize = 1 << 22;
 
 /// Where the replayed copy of one block is.
 #[derive(Debug, Clone, Copy)]
@@ -84,21 +86,20 @@ impl BlockSource for Overlay {
             let from = offset.max(start);
             let to = end.min(start.saturating_add(size));
             let dst = buf
-                .get_mut(to_usize(from.saturating_sub(offset))?..to_usize(to.saturating_sub(offset))?)
+                .get_mut(
+                    to_usize(from.saturating_sub(offset))?..to_usize(to.saturating_sub(offset))?,
+                )
                 .ok_or_else(|| other("journal overlay range"))?;
             self.base
                 .read_at(copy.at.saturating_add(from.saturating_sub(start)), dst)?;
             // An escaped copy had the journal magic in its first four bytes zeroed.
             if copy.escaped {
-                for (i, b) in dst.iter_mut().enumerate() {
-                    let pos = from.saturating_sub(start).saturating_add(i as u64);
-                    if let Some(&m) = usize::try_from(pos)
-                        .ok()
-                        .and_then(|p| MAGIC.to_be_bytes().get(p).copied())
-                        .as_ref()
-                    {
-                        *b = m;
-                    }
+                let skip = to_usize(from.saturating_sub(start))?;
+                for (b, m) in dst
+                    .iter_mut()
+                    .zip(MAGIC.to_be_bytes().into_iter().skip(skip))
+                {
+                    *b = m;
                 }
             }
         }
@@ -260,7 +261,10 @@ pub(crate) fn replay(vol: &Volume) -> Result<Option<Overlay>> {
         return Err(invalid("journal superblock", u64::from(kind)));
     }
     if be32(&log.buf, 0xC)? != vol.sb.block_size {
-        return Err(invalid("journal block size", u64::from(be32(&log.buf, 0xC)?)));
+        return Err(invalid(
+            "journal block size",
+            u64::from(be32(&log.buf, 0xC)?),
+        ));
     }
     let max = be32(&log.buf, 0x10)?;
     log.first = be32(&log.buf, 0x14)?;
@@ -279,7 +283,10 @@ pub(crate) fn replay(vol: &Volume) -> Result<Option<Overlay>> {
     }
     if log.checksummed() {
         if u8_at(&log.buf, 0x50)? != 4 {
-            return Err(invalid("journal checksum type", u64::from(u8_at(&log.buf, 0x50)?)));
+            return Err(invalid(
+                "journal checksum type",
+                u64::from(u8_at(&log.buf, 0x50)?),
+            ));
         }
         let c = crc32c(!0, slice(&log.buf, 0, 0xFC)?);
         let c = crc32c(c, &[0; 4]);
@@ -316,8 +323,8 @@ pub(crate) fn replay(vol: &Volume) -> Result<Option<Overlay>> {
     let mut left = log.end.saturating_sub(log.first);
     // Transactions follow each other with consecutive sequence numbers; the
     // first block that does not belong ends the log.
+    // A descriptor whose data fails its checksum ends the log before its commit.
     while left > 0 && intact {
-        // (a descriptor whose data fails its checksum ends the log before its commit)
         log.read(at)?;
         left = left.saturating_sub(1);
         if be32(&log.buf, 0)? != MAGIC || be32(&log.buf, 8)? != sequence {
@@ -362,6 +369,9 @@ pub(crate) fn replay(vol: &Volume) -> Result<Option<Overlay>> {
                     break;
                 }
                 pending_revokes.extend(revoked(&log)?);
+                if pending_revokes.len().saturating_add(revokes.len()) > MAX_REVOKES {
+                    return Err(limit("journal revoke records", MAX_REVOKES as u64));
+                }
             }
             COMMIT => {
                 if !log.commit_ok()? {

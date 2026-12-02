@@ -99,7 +99,10 @@ pub(crate) fn list(vol: &Volume, inode: &Inode) -> Result<Vec<Xattr>> {
         }
         let block = vol.block(inode.xattr_block)?;
         if le32(&block, 0)? != MAGIC || le32(&block, 8)? != 1 {
-            return Err(invalid("extended attribute block header", inode.xattr_block));
+            return Err(invalid(
+                "extended attribute block header",
+                inode.xattr_block,
+            ));
         }
         if vol.sb.metadata_csum() {
             let c = crc32c(vol.sb.csum_seed, &inode.xattr_block.to_le_bytes());
