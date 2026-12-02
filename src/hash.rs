@@ -123,7 +123,7 @@ fn legacy(name: &[u8], unsigned: bool) -> u32 {
 pub(crate) fn hash(version: u8, seed: [u32; 4], name: &[u8]) -> Option<(u32, u32)> {
     let unsigned = version >= UNSIGNED;
     let kind = if unsigned {
-        version - UNSIGNED
+        version.saturating_sub(UNSIGNED)
     } else {
         version
     };
@@ -134,7 +134,7 @@ pub(crate) fn hash(version: u8, seed: [u32; 4], name: &[u8]) -> Option<(u32, u32
             let mut at = 0;
             while let Some(rest) = name.get(at..).filter(|r| !r.is_empty()) {
                 half_md4(&mut buf, pack(rest, unsigned));
-                at += 32.min(rest.len());
+                at = at.saturating_add(32.min(rest.len()));
             }
             (buf[1], buf[2])
         }
@@ -142,7 +142,7 @@ pub(crate) fn hash(version: u8, seed: [u32; 4], name: &[u8]) -> Option<(u32, u32
             let mut at = 0;
             while let Some(rest) = name.get(at..).filter(|r| !r.is_empty()) {
                 tea(&mut buf, pack(rest, unsigned));
-                at += 16.min(rest.len());
+                at = at.saturating_add(16.min(rest.len()));
             }
             (buf[0], buf[1])
         }

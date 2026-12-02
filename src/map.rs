@@ -115,7 +115,11 @@ fn extent(vol: &Volume, inode: &Inode, at: u64) -> Result<Run> {
         if depth == 0 {
             let raw = le16(node, entry.saturating_add(4))?;
             let written = raw <= WRITTEN_MAX;
-            let len = u64::from(if written { raw } else { raw - WRITTEN_MAX });
+            let len = u64::from(if written {
+                raw
+            } else {
+                raw.saturating_sub(WRITTEN_MAX)
+            });
             let disk = wide(
                 le32(node, entry.saturating_add(8))?,
                 u32::from(le16(node, entry.saturating_add(6))?),
@@ -190,18 +194,19 @@ fn block_map(vol: &Volume, inode: &Inode, at: u64) -> Result<Run> {
             loop {
                 if next == 0 {
                     // The whole subtree below this pointer is a hole.
-                    return Ok(hole(rest % width, width));
+                    return Ok(hole(rest.checked_rem(width).unwrap_or(0), width));
                 }
                 let block = run(vol, u64::from(next), 1)?
                     .disk
                     .map_or(Err(invalid("indirect block", 0)), |b| vol.block(b))?;
-                width = (width / per).max(1);
-                let index = to_usize((rest / width) % per)?;
+                width = width.checked_div(per).unwrap_or(1).max(1);
+                let entry = rest.checked_div(width).and_then(|e| e.checked_rem(per));
+                let index = to_usize(entry.unwrap_or(0))?;
                 if width == 1 {
                     return pointers(vol, &block, index);
                 }
                 next = le32(&block, index.saturating_mul(4))?;
-                rest %= width.saturating_mul(per);
+                rest = rest.checked_rem(width.saturating_mul(per)).unwrap_or(0);
             }
         }
         rest = rest.saturating_sub(covered);

@@ -318,8 +318,13 @@ impl Superblock {
         if group >= self.groups {
             return Err(invalid("group number", group));
         }
-        let per = u64::from(self.block_size / self.desc_size);
-        let index = group / per;
+        let per = u64::from(
+            self.block_size
+                .checked_div(self.desc_size)
+                .unwrap_or(0)
+                .max(1),
+        );
+        let index = group.checked_div(per).unwrap_or(0);
         let block =
             if self.has_incompat(incompat::META_BG) && index >= u64::from(self.first_meta_bg) {
                 let first = index
@@ -332,7 +337,8 @@ impl Superblock {
                     .saturating_add(1)
                     .saturating_add(index)
             };
-        let offset = (group % per).saturating_mul(u64::from(self.desc_size));
+        let slot = group.checked_rem(per).unwrap_or(0);
+        let offset = slot.saturating_mul(u64::from(self.desc_size));
         Ok((
             block,
             usize::try_from(offset).map_err(|_| overflow("group"))?,

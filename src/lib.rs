@@ -135,6 +135,11 @@ impl Volume {
         }
     }
 
+    /// Bytes in a block.
+    pub fn block_len(&self) -> u64 {
+        u64::from(self.sb.block_size)
+    }
+
     /// Metadata block `number`, cached.
     pub fn block(&self, number: u64) -> Result<Arc<[u8]>> {
         if number >= self.sb.blocks {
@@ -169,12 +174,14 @@ impl Volume {
             .checked_sub(1)
             .filter(|&i| i < self.sb.inodes)
             .ok_or_else(|| invalid("inode number", u64::from(number)))?;
-        let per = self.sb.inodes_per_group.max(1);
-        let group = self.group(u64::from(index / per))?;
-        let byte = u64::from(index % per).saturating_mul(u64::from(self.sb.inode_size));
-        let size = u64::from(self.sb.block_size.max(1));
-        let data = self.block(group.inode_table.saturating_add(byte / size))?;
-        Ok((data, to_usize(byte % size)?))
+        let per = self.sb.inodes_per_group;
+        let group = self.group(u64::from(index.checked_div(per).unwrap_or(0)))?;
+        let slot = u64::from(index.checked_rem(per).unwrap_or(0));
+        let byte = slot.saturating_mul(u64::from(self.sb.inode_size));
+        let size = self.block_len();
+        let block = byte.checked_div(size).unwrap_or(0);
+        let data = self.block(group.inode_table.saturating_add(block))?;
+        Ok((data, to_usize(byte.checked_rem(size).unwrap_or(0))?))
     }
 
     /// Inode `number`, whatever it holds.
@@ -203,12 +210,12 @@ impl Volume {
     /// Reads the content of `inode` at `offset` into `out`, which must lie
     /// within the file. Runs of blocks are read in one piece.
     pub fn read_blocks(&self, inode: &Inode, offset: u64, out: &mut [u8]) -> Result<()> {
-        let size = u64::from(self.sb.block_size.max(1));
+        let size = self.block_len();
         let mut done = 0usize;
         while done < out.len() {
             let pos = offset.saturating_add(done as u64);
-            let run = map::map(self, inode, pos / size)?;
-            let within = pos % size;
+            let run = map::map(self, inode, pos.checked_div(size).unwrap_or(0))?;
+            let within = pos.checked_rem(size).unwrap_or(0);
             let left = out.len().saturating_sub(done);
             let take = run
                 .len
@@ -543,7 +550,7 @@ impl Ext {
         if vol.sb.has_compat(compat::ORPHAN_FILE) && vol.sb.has_ro(ro_compat::ORPHAN_PRESENT) {
             let file = vol.inode(vol.sb.orphan_file_inode)?;
             let size = u64::from(vol.sb.block_size.max(1));
-            for number in 0..file.size.min(1 << 24) / size {
+            for number in 0..file.size.min(1 << 24).checked_div(size).unwrap_or(0) {
                 let mut data = vec![0u8; to_usize(size)?];
                 vol.read_blocks(&file, number.saturating_mul(size), &mut data)?;
                 // Each block ends with a magic and a checksum.
@@ -865,7 +872,8 @@ impl FileSystem for Ext {
                 for bit in 0..8u32 {
                     let n = (i as u64).saturating_mul(8).saturating_add(u64::from(bit));
                     if n < count && byte & 1u8.wrapping_shl(bit) != 0 {
-                        let slot = to_usize(base.saturating_add(n) / width)?;
+                        let at = base.saturating_add(n).checked_div(width).unwrap_or(0);
+                        let slot = to_usize(at)?;
                         if let Some(u) = used.get_mut(slot) {
                             *u = u.saturating_add(1);
                         }

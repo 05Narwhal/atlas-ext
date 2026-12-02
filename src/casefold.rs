@@ -36,6 +36,8 @@ fn hangul(cp: u32, out: &mut Vec<char>) -> bool {
         return false;
     };
     let tail = s % 28;
+    // `s` is below 11 172: nothing here can overflow.
+    #[allow(clippy::arithmetic_side_effects)]
     let parts = [
         Some(0x1100 + s / 588),
         Some(0x1161 + (s % 588) / 28),

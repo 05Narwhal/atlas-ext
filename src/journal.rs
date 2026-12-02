@@ -81,7 +81,9 @@ impl BlockSource for Overlay {
         }
         let size = self.block_size;
         let end = offset.saturating_add(buf.len() as u64);
-        for (&block, copy) in self.blocks.range(offset / size..=(end - 1) / size) {
+        let first = offset.checked_div(size).unwrap_or(0);
+        let last = end.saturating_sub(1).checked_div(size).unwrap_or(0);
+        for (&block, copy) in self.blocks.range(first..=last) {
             let start = block.saturating_mul(size);
             let from = offset.max(start);
             let to = end.min(start.saturating_add(size));
@@ -177,7 +179,9 @@ fn tags(log: &Log<'_>) -> Result<Vec<Tag>> {
         16
     } else {
         // blocknr, checksum, flags, then the high half and the v2 padding.
-        8 + if wide { 4 } else { 0 } + if log.incompat & F_CSUM_V2 != 0 { 2 } else { 0 }
+        let high = if wide { 4 } else { 0 };
+        let pad = if log.incompat & F_CSUM_V2 != 0 { 2 } else { 0 };
+        8usize.saturating_add(high).saturating_add(pad)
     };
     let room = log
         .buf
