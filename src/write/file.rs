@@ -47,7 +47,9 @@ impl File {
         } else if ino.is(flags::EXTENTS) {
             Kind::Extents(ExtentMap::load(ctx, &ino)?)
         } else if ctx.vol.sb.cluster_ratio > 1 {
-            return Err(Error::Unsupported("a block-mapped file on a bigalloc volume".into()));
+            return Err(Error::Unsupported(
+                "a block-mapped file on a bigalloc volume".into(),
+            ));
         } else {
             Kind::Pointers(PointerMap::new())
         };
@@ -158,7 +160,12 @@ impl File {
     }
 
     /// Turns an inline file into an ordinary one holding the same bytes.
-    fn leave_inline(&mut self, ctx: &mut Ctx<'_>, target: &dyn BlockTarget, now: Timestamp) -> Result<()> {
+    fn leave_inline(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        target: &dyn BlockTarget,
+        now: Timestamp,
+    ) -> Result<()> {
         let data = self.inline_bytes()?;
         let mut entries = ibody::parse(self.ino.tail())?;
         entries.retain(|e| !e.is_data());
@@ -219,7 +226,9 @@ impl File {
         };
         let zero_base = |b: u64, runs: &[Ext]| {
             fresh.iter().any(|e| e.lblk <= b && b < e.end())
-                || runs.iter().any(|e| e.unwritten && e.lblk <= b && b < e.end())
+                || runs
+                    .iter()
+                    .any(|e| e.unwritten && e.lblk <= b && b < e.end())
         };
         let runs = self.runs(ctx, first, last.saturating_add(1))?;
         let mapped: u64 = runs.iter().map(|e| e.len).sum();
@@ -240,9 +249,7 @@ impl File {
                     let mut buf = vec![0u8; bsz];
                     if !zero_base(at, &runs) {
                         let disk = run.pblk.saturating_add(at.saturating_sub(run.lblk));
-                        ctx.vol
-                            .source
-                            .read_at(disk.saturating_mul(bs), &mut buf)?;
+                        ctx.vol.source.read_at(disk.saturating_mul(bs), &mut buf)?;
                     }
                     let from = to_usize(offset.max(lo).saturating_sub(lo))?;
                     let upto = to_usize(end.min(lo.saturating_add(bs)).saturating_sub(lo))?;
@@ -450,9 +457,8 @@ impl File {
         let first_whole = offset.div_ceil(bs);
         let last_whole = end.checked_div(bs).unwrap_or(0);
         // Partial edges are zeroed by writing zeros over them.
-        let edge = |a: u64, b: u64| -> Vec<(u64, u64)> {
-            if a < b { vec![(a, b)] } else { Vec::new() }
-        };
+        let edge =
+            |a: u64, b: u64| -> Vec<(u64, u64)> { if a < b { vec![(a, b)] } else { Vec::new() } };
         let mut zero = Vec::new();
         if first_whole <= last_whole {
             zero.extend(edge(offset, first_whole.saturating_mul(bs).min(end)));
@@ -462,7 +468,13 @@ impl File {
         }
         for (a, b) in zero {
             let n = to_usize(b.saturating_sub(a))?;
-            let mapped = !self.runs(ctx, a.checked_div(bs).unwrap_or(0), a.checked_div(bs).unwrap_or(0).saturating_add(1))?.is_empty();
+            let mapped = !self
+                .runs(
+                    ctx,
+                    a.checked_div(bs).unwrap_or(0),
+                    a.checked_div(bs).unwrap_or(0).saturating_add(1),
+                )?
+                .is_empty();
             if mapped {
                 self.write_blocks(ctx, target, a, &vec![0u8; n])?;
             }
@@ -536,11 +548,5 @@ impl File {
         self.ino.set_sectors(ctx.vol, new)?;
         self.ino.store(ctx.vol, ctx.txn)?;
         Ok(self.ino)
-    }
-
-    /// Everything the file's blocks and tree nodes hold, given back; for
-    /// removing the file. The inode itself is the caller's.
-    pub fn free_all(&mut self, ctx: &mut Ctx<'_>, target: &dyn BlockTarget, now: Timestamp) -> Result<()> {
-        self.truncate(ctx, target, 0, now)
     }
 }

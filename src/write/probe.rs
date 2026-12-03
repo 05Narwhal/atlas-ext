@@ -238,3 +238,122 @@ pub fn fuzz(data: &[u8]) {
     let _ = writer.commit(txn);
     let _ = writer.alloc.check_allocation(&writer.vol);
 }
+
+impl Writer {
+    /// One transaction: `f` runs, then everything it staged is committed.
+    fn run<R>(
+        &mut self,
+        f: impl FnOnce(&mut super::Ctx<'_>, &dyn BlockTarget) -> Result<R>,
+    ) -> Result<R> {
+        let mut txn = Txn::new();
+        let out = {
+            let mut ctx = super::Ctx {
+                vol: &self.vol,
+                alloc: &self.alloc,
+                txn: &mut txn,
+            };
+            f(&mut ctx, &*self.target)?
+        };
+        self.commit(txn)?;
+        Ok(out)
+    }
+}
+
+/// Random writes, truncations, punches and rebuilds of the files `inos`,
+/// against a model of each; returns what each file should now hold. A
+/// rebuild frees the file's blocks and gives it a new inode in the same slot.
+pub fn file_ops(
+    target: Arc<dyn BlockTarget>,
+    seed: u64,
+    rounds: u32,
+    cap: u64,
+    inos: &[u32],
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::file::File;
+    use super::inode::WInode;
+
+    let mut w = Writer::open(target)?;
+    let mut random = Random(seed);
+    let mut models: Vec<(u32, Vec<u8>)> = Vec::new();
+    for &n in inos {
+        let data = w.run(|ctx, _| {
+            let file = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+            let size = usize::try_from(file.size()).map_err(|_| crate::bytes::other("size"))?;
+            file.read(ctx, 0, size)
+        })?;
+        models.push((n, data));
+    }
+    let to_usize = |v: u64| usize::try_from(v).unwrap_or(0);
+    for round in 0..rounds {
+        let i = to_usize(random.below(models.len() as u64));
+        let now = Timestamp::from_unix(1_800_000_000, round);
+        let Some((n, model)) = models.get_mut(i) else {
+            break;
+        };
+        let n = *n;
+        let at = random.below(cap);
+        let len = 1 + random.below(20_000).min(cap.saturating_sub(at));
+        match random.below(12) {
+            0..=6 => {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| 1 + u8::try_from(random.below(250)).unwrap_or(0))
+                    .collect();
+                let end = to_usize(at + len);
+                if model.len() < end {
+                    model.resize(end, 0);
+                }
+                if let Some(dst) = model.get_mut(to_usize(at)..end) {
+                    dst.copy_from_slice(&data);
+                }
+                w.run(|ctx, t| {
+                    let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+                    f.write_at(ctx, t, at, &data, now)?;
+                    f.finish(ctx).map(|_| ())
+                })?;
+            }
+            7 | 8 => {
+                let to = random.below(cap);
+                model.resize(to_usize(to), 0);
+                w.run(|ctx, t| {
+                    let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+                    f.truncate(ctx, t, to, now)?;
+                    f.finish(ctx).map(|_| ())
+                })?;
+            }
+            9 | 10 => {
+                let size = model.len() as u64;
+                let end = (at + len).min(size);
+                if at < end
+                    && let Some(dst) = model.get_mut(to_usize(at)..to_usize(end))
+                {
+                    dst.fill(0);
+                }
+                w.run(|ctx, t| {
+                    let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+                    f.punch(ctx, t, at, len, now)?;
+                    f.finish(ctx).map(|_| ())
+                })?;
+            }
+            _ => {
+                let data = model.clone();
+                let generation = u32::try_from(random.below(1 << 30)).unwrap_or(1);
+                w.run(|ctx, t| {
+                    let old = WInode::load(ctx.vol, ctx.txn, n)?;
+                    let (mode, links) = (old.mode(), old.links());
+                    let mut f = File::open(ctx, old)?;
+                    f.truncate(ctx, t, 0, now)?;
+                    f.finish(ctx)?;
+                    let mut ino = WInode::fresh(ctx.vol, n, mode, generation, now)?;
+                    ino.set_links(links)?;
+                    ino.set_owner(0, 0)?;
+                    let mut f = File::create(ctx, ino)?;
+                    f.write_at(ctx, t, 0, &data, now)?;
+                    f.finish(ctx).map(|_| ())
+                })?;
+            }
+        }
+    }
+    Ok(models)
+}

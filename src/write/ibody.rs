@@ -132,9 +132,18 @@ pub(crate) fn serialize(area: &mut [u8], entries: &[Entry]) -> Result<bool> {
         put(
             area,
             at,
-            &[u8::try_from(e.name.len()).map_err(|_| other("attribute name"))?, e.index],
+            &[
+                u8::try_from(e.name.len()).map_err(|_| other("attribute name"))?,
+                e.index,
+            ],
         )?;
-        put(area, at.saturating_add(2), &u16::try_from(offs).map_err(|_| other("attribute"))?.to_le_bytes())?;
+        put(
+            area,
+            at.saturating_add(2),
+            &u16::try_from(offs)
+                .map_err(|_| other("attribute"))?
+                .to_le_bytes(),
+        )?;
         put(area, at.saturating_add(4), &e.inum.to_le_bytes())?;
         put(area, at.saturating_add(8), &size.to_le_bytes())?;
         put(area, at.saturating_add(12), &e.hash.to_le_bytes())?;

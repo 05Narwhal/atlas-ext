@@ -43,3 +43,7 @@ undocumented_unsafe_blocks = "deny"
 [[example]]
 name = "alloc_probe"
 required-features = ["test-util"]
+
+[[example]]
+name = "file_probe"
+required-features = ["test-util"]

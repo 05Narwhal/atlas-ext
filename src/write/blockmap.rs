@@ -90,9 +90,9 @@ impl PointerMap {
             if ptr == 0 {
                 return Ok(0);
             }
-            ptr = ctx.txn.view(ctx.vol, u64::from(ptr), |b| {
-                le32(b, idx.saturating_mul(4))
-            })?;
+            ptr = ctx
+                .txn
+                .view(ctx.vol, u64::from(ptr), |b| le32(b, idx.saturating_mul(4)))?;
             checked(ctx, ptr)?;
         }
         Ok(u64::from(ptr))
@@ -102,12 +102,10 @@ impl PointerMap {
         let bytes = value.to_le_bytes();
         let dst = match *place {
             Place::Inode(at) => ino.block_mut()?.get_mut(at..at.saturating_add(4)),
-            Place::Block(b, at) => ctx
-                .txn
-                .edit(ctx.vol, b)?
-                .get_mut(at..at.saturating_add(4)),
+            Place::Block(b, at) => ctx.txn.edit(ctx.vol, b)?.get_mut(at..at.saturating_add(4)),
         };
-        dst.ok_or_else(|| other("block map"))?.copy_from_slice(&bytes);
+        dst.ok_or_else(|| other("block map"))?
+            .copy_from_slice(&bytes);
         Ok(())
     }
 
@@ -128,9 +126,13 @@ impl PointerMap {
                 let got = ctx
                     .alloc
                     .alloc_blocks(ctx.vol, ctx.txn, goal, 1, Purpose::Metadata)?;
-                let b = got.first().map(|g| g.start).ok_or_else(|| other("block map"))?;
+                let b = got
+                    .first()
+                    .map(|g| g.start)
+                    .ok_or_else(|| other("block map"))?;
                 let b32 = u32::try_from(b).map_err(|_| invalid("block map pointer", b))?;
-                ctx.txn.put(ctx.vol, b, vec![0u8; to_usize(ctx.vol.block_len())?])?;
+                ctx.txn
+                    .put(ctx.vol, b, vec![0u8; to_usize(ctx.vol.block_len())?])?;
                 Self::write(ctx, ino, &place, b32)?;
                 self.delta = self.delta.saturating_add(1);
                 ptr = b32;
@@ -177,7 +179,10 @@ impl PointerMap {
             )?;
             for rg in ranges {
                 if rg.end > MAX_POINTER {
-                    return Err(crate::bytes::limit("a block map's block number", MAX_POINTER));
+                    return Err(crate::bytes::limit(
+                        "a block map's block number",
+                        MAX_POINTER,
+                    ));
                 }
                 for p in rg.clone() {
                     let p32 = u32::try_from(p).map_err(|_| invalid("block map pointer", p))?;
@@ -254,11 +259,21 @@ impl PointerMap {
                 let w = span;
                 base = base.saturating_add(w);
                 span = span.saturating_mul(per);
-                (u32::try_from(slot - 11).unwrap_or(1), s, w)
+                (u32::try_from(slot.saturating_sub(11)).unwrap_or(1), s, w)
             };
             let at = slot.saturating_mul(4);
             let ptr = checked(ctx, le32(ino.block(), at)?)?;
-            let new = free_entry(ctx, ptr, level, start, width, per, (from, to), &mut data, &mut meta)?;
+            let new = free_entry(
+                ctx,
+                ptr,
+                level,
+                start,
+                width,
+                per,
+                (from, to),
+                &mut data,
+                &mut meta,
+            )?;
             if new != ptr {
                 Self::write(ctx, ino, &Place::Inode(at), new)?;
             }
@@ -317,7 +332,17 @@ fn free_entry(
         }
         let at = i.saturating_mul(4);
         let e = checked(ctx, le32(&table, at)?)?;
-        let n = free_entry(ctx, e, level.saturating_sub(1), lo, child, per, range, data, meta)?;
+        let n = free_entry(
+            ctx,
+            e,
+            level.saturating_sub(1),
+            lo,
+            child,
+            per,
+            range,
+            data,
+            meta,
+        )?;
         if n != e {
             table
                 .get_mut(at..at.saturating_add(4))

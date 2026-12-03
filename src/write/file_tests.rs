@@ -74,7 +74,11 @@ impl Bed {
         .expect("new file")
     }
 
-    fn edit(&self, n: u32, f: impl FnOnce(&mut File, &mut Ctx<'_>, &dyn BlockTarget) -> Result<()>) -> Result<()> {
+    fn edit(
+        &self,
+        n: u32,
+        f: impl FnOnce(&mut File, &mut Ctx<'_>, &dyn BlockTarget) -> Result<()>,
+    ) -> Result<()> {
         self.run(|ctx, target| {
             let ino = WInode::load(ctx.vol, ctx.txn, n)?;
             let mut file = File::open(ctx, ino)?;
@@ -102,7 +106,9 @@ impl Bed {
 
 fn pattern(seed: u64, len: usize) -> Vec<u8> {
     let mut r = Random(seed);
-    (0..len).map(|_| u8::try_from(r.below(251)).unwrap() + 1).collect()
+    (0..len)
+        .map(|_| u8::try_from(r.below(251)).unwrap() + 1)
+        .collect()
 }
 
 /// Random operations against a model; `cap` is the largest file.
@@ -141,12 +147,21 @@ fn model(name: &str, seed: u64, rounds: u32, cap: u64) {
         };
         result.unwrap_or_else(|e| panic!("{name} round {round} op {op}: {e}"));
         let (got, _) = bed.read(n);
-        assert!(got == want, "{name} round {round} op {op}: contents differ (len {} vs {})", got.len(), want.len());
+        assert!(
+            got == want,
+            "{name} round {round} op {op}: contents differ (len {} vs {})",
+            got.len(),
+            want.len()
+        );
     }
     // Emptying the file gives everything back.
-    bed.edit(n, |f, ctx, t| f.truncate(ctx, t, 0, stamp(0))).unwrap();
+    bed.edit(n, |f, ctx, t| f.truncate(ctx, t, 0, stamp(0)))
+        .unwrap();
     let (got, sectors) = bed.read(n);
-    assert!(got.is_empty() && sectors == 0, "{name}: {sectors} sectors left");
+    assert!(
+        got.is_empty() && sectors == 0,
+        "{name}: {sectors} sectors left"
+    );
 }
 
 #[test]
@@ -170,4 +185,156 @@ fn clustered_files_match_the_model() {
 fn inline_files_match_the_model() {
     model("inl", 6, 150, 400);
     model("inl", 7, 60, 60_000);
+}
+
+/// Storing an inode that was only loaded changes nothing, checksum included.
+#[test]
+fn an_unchanged_inode_is_stored_byte_for_byte() {
+    for name in [
+        "groups", "cluster", "plain", "ind", "k4", "inl", "clean", "dirty4",
+    ] {
+        let bed = Bed::new(name);
+        let (vol, alloc) =
+            open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap_or_else(|_| {
+                // A volume with a journal to replay is not opened for writing.
+                let sb = crate::superblock(&*bed.target).unwrap();
+                let vol = crate::Volume::new(Arc::clone(&bed.target) as _, sb);
+                let alloc = super::alloc::Allocator::open(&vol).unwrap();
+                (vol, alloc)
+            });
+        let mut checked = 0u32;
+        for n in 1..=vol.sb.inodes.min(2000) {
+            let Ok(mut ino) = WInode::load(&vol, &Txn::new(), n) else {
+                continue;
+            };
+            if ino.raw().iter().all(|&b| b == 0) {
+                continue;
+            }
+            let before = ino.raw().to_vec();
+            let mut txn = Txn::new();
+            ino.store(&vol, &mut txn).unwrap();
+            assert_eq!(ino.raw(), &before[..], "{name} inode {n}");
+            checked += 1;
+        }
+        assert!(checked > 0, "{name}");
+        drop(alloc);
+    }
+}
+
+#[test]
+fn times_survive_the_extra_word() {
+    let bed = Bed::new("k4");
+    let (vol, _) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+    for secs in [
+        -2_147_483_648i64,
+        -1,
+        0,
+        1_700_000_000,
+        2_147_483_648,
+        4_000_000_000,
+        9_000_000_000,
+    ] {
+        let t = Timestamp::from_unix(secs, 123_456_789);
+        let mut ino = WInode::fresh(&vol, 20, 0o100_644, 1, t).unwrap();
+        let view = ino.view(&vol).unwrap();
+        assert_eq!(view.mtime, t, "{secs}");
+        assert_eq!(view.crtime, Some(t), "{secs}");
+    }
+}
+
+#[test]
+fn a_damaged_extent_tree_is_refused_not_followed() {
+    let bed = Bed::new("groups");
+    let n = bed.new_file();
+    // Eleven separate extents: a tree one level deep.
+    bed.edit(n, |f, ctx, t| {
+        for i in 0..11u64 {
+            f.write_at(ctx, t, i * 4096, b"x", stamp(1))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (vol, _) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+    let inode = vol.inode(n).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([inode.block[6], inode.block[7]]),
+        1,
+        "depth"
+    );
+    let leaf = u64::from(u32::from_le_bytes(inode.block[16..20].try_into().unwrap()));
+    let size = vol.block_len();
+    let mut good = vec![0u8; usize::try_from(size).unwrap()];
+    atlas_fs_core::io::block::BlockSource::read_at(&*bed.target, leaf * size, &mut good).unwrap();
+    type Damage = Box<dyn Fn(&mut [u8])>;
+    let attempts: [(&str, Damage); 6] = [
+        ("magic", Box::new(|b| b[0] ^= 1)),
+        ("entries above max", Box::new(|b| b[2] = 0xFF)),
+        ("checksum", Box::new(|b| b[20] ^= 1)),
+        ("depth", Box::new(|b| b[6] = 3)),
+        (
+            "block past the volume",
+            Box::new(|b| b[12 + 8..12 + 12].copy_from_slice(&u32::MAX.to_le_bytes())),
+        ),
+        (
+            "order",
+            Box::new(|b| b[12..16].copy_from_slice(&u32::MAX.to_le_bytes())),
+        ),
+    ];
+    for (what, damage) in attempts {
+        let mut bad = good.clone();
+        damage(&mut bad);
+        bed.target.write_at(leaf * size, &bad).unwrap();
+        let (vol, alloc) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+        let mut txn = Txn::new();
+        let ctx = Ctx {
+            vol: &vol,
+            alloc: &alloc,
+            txn: &mut txn,
+        };
+        let ino = WInode::load(ctx.vol, ctx.txn, n).unwrap();
+        assert!(File::open(&ctx, ino).is_err(), "{what} was accepted");
+    }
+    bed.target.write_at(leaf * size, &good).unwrap();
+}
+
+#[test]
+fn a_damaged_block_map_is_refused_not_followed() {
+    let bed = Bed::new("ind");
+    let n = bed.new_file();
+    bed.edit(n, |f, ctx, t| {
+        f.write_at(ctx, t, 0, &vec![7u8; 40_000], stamp(1))
+    })
+    .unwrap();
+    let (vol, alloc) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+    for bogus in [u32::MAX, 1, u32::try_from(vol.sb.blocks).unwrap()] {
+        let mut txn = Txn::new();
+        let mut ctx = Ctx {
+            vol: &vol,
+            alloc: &alloc,
+            txn: &mut txn,
+        };
+        let mut ino = WInode::load(ctx.vol, ctx.txn, n).unwrap();
+        // Direct pointer 3 and the single indirect pointer.
+        ino.block_mut().unwrap()[12..16].copy_from_slice(&bogus.to_le_bytes());
+        let mut file = File::open(&ctx, ino).unwrap();
+        assert!(
+            file.truncate(&mut ctx, &*bed.target, 0, stamp(2)).is_err(),
+            "pointer {bogus}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_attribute_area_is_refused() {
+    use super::ibody::parse;
+    let mut area = vec![0u8; 96];
+    area[0..4].copy_from_slice(&0xEA02_0000u32.to_le_bytes());
+    // An entry whose name runs past the area, then whose value does.
+    area[4] = 200;
+    area[5] = 7;
+    assert!(parse(&area).is_err());
+    area[4] = 4;
+    area[6..8].copy_from_slice(&5000u16.to_le_bytes());
+    area[12..16].copy_from_slice(&40u32.to_le_bytes());
+    assert!(parse(&area).is_err());
 }

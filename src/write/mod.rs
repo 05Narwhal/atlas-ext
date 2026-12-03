@@ -19,11 +19,11 @@ mod layout;
 pub(crate) mod txn;
 mod verify;
 
+#[cfg(test)]
+mod file_tests;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod probe;
-#[cfg(test)]
-mod file_tests;
 #[cfg(test)]
 mod tests;
 
@@ -95,8 +95,12 @@ impl Ctx<'_> {
     /// Turns on a read-only-compatible feature in the superblock.
     pub fn set_ro_compat(&mut self, bit: u32) -> Result<()> {
         let sb = &self.vol.sb;
-        let at = usize::try_from(crate::sb::SB_OFFSET.checked_rem(self.vol.block_len()).unwrap_or(0))
-            .map_err(|_| crate::bytes::other("superblock"))?;
+        let at = usize::try_from(
+            crate::sb::SB_OFFSET
+                .checked_rem(self.vol.block_len())
+                .unwrap_or(0),
+        )
+        .map_err(|_| crate::bytes::other("superblock"))?;
         let block = sb.superblock_block();
         let raw = self
             .txn

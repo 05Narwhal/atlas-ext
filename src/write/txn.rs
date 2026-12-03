@@ -38,7 +38,12 @@ impl Txn {
     }
 
     /// Looks at a block as this transaction sees it, without copying it.
-    pub fn view<R>(&self, vol: &Volume, number: u64, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+    pub fn view<R>(
+        &self,
+        vol: &Volume,
+        number: u64,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
         match self.staged.get(&number) {
             Some(data) => f(data),
             None => f(&vol.block(number)?),

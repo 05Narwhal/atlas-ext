@@ -70,12 +70,7 @@ fn node_room(vol: &crate::Volume) -> usize {
 }
 
 /// The entries of one node, checked: `(depth, entries)`.
-fn parse_node(
-    ctx: &Ctx<'_>,
-    node: &[u8],
-    seed: u32,
-    root: bool,
-) -> Result<(u16, Vec<[u8; 12]>)> {
+fn parse_node(ctx: &Ctx<'_>, node: &[u8], seed: u32, root: bool) -> Result<(u16, Vec<[u8; 12]>)> {
     let magic = le16(node, 0)?;
     let entries = usize::from(le16(node, 2)?);
     let max = usize::from(le16(node, 4)?);
@@ -127,44 +122,48 @@ impl ExtentMap {
         // Nodes still to read, with the depth each must have; the next one to
         // read is at the end.
         let mut todo: Vec<(u64, u16)> = Vec::new();
-        let mut take = |entries: &[[u8; 12]], depth: u16, todo: &mut Vec<(u64, u16)>| -> Result<()> {
-            if depth == 0 {
-                for e in entries {
-                    let raw = u64::from(le16(e, 4)?);
-                    let unwritten = raw > WRITTEN_MAX;
-                    let len = if unwritten {
-                        raw.saturating_sub(WRITTEN_MAX)
-                    } else {
-                        raw
-                    };
-                    let ext = Ext {
-                        lblk: u64::from(le32(e, 0)?),
-                        len,
-                        pblk: wide(le32(e, 8)?, u32::from(le16(e, 6)?)),
-                        unwritten,
-                    };
-                    let after = list.last().map_or(0, Ext::end);
-                    let ok = len > 0
-                        && ext.lblk >= after
-                        && ext.end() <= END
-                        && ext.pblk >= vol.sb.first_data_block
-                        && ext.pblk.checked_add(len).is_some_and(|e| e <= vol.sb.blocks);
-                    if !ok {
-                        return Err(invalid("extent", ext.lblk));
+        let mut take =
+            |entries: &[[u8; 12]], depth: u16, todo: &mut Vec<(u64, u16)>| -> Result<()> {
+                if depth == 0 {
+                    for e in entries {
+                        let raw = u64::from(le16(e, 4)?);
+                        let unwritten = raw > WRITTEN_MAX;
+                        let len = if unwritten {
+                            raw.saturating_sub(WRITTEN_MAX)
+                        } else {
+                            raw
+                        };
+                        let ext = Ext {
+                            lblk: u64::from(le32(e, 0)?),
+                            len,
+                            pblk: wide(le32(e, 8)?, u32::from(le16(e, 6)?)),
+                            unwritten,
+                        };
+                        let after = list.last().map_or(0, Ext::end);
+                        let ok = len > 0
+                            && ext.lblk >= after
+                            && ext.end() <= END
+                            && ext.pblk >= vol.sb.first_data_block
+                            && ext
+                                .pblk
+                                .checked_add(len)
+                                .is_some_and(|e| e <= vol.sb.blocks);
+                        if !ok {
+                            return Err(invalid("extent", ext.lblk));
+                        }
+                        list.push(ext);
+                        if list.len() > MAX_RUNS {
+                            return Err(limit("extents of a file", MAX_RUNS as u64));
+                        }
                     }
-                    list.push(ext);
-                    if list.len() > MAX_RUNS {
-                        return Err(limit("extents of a file", MAX_RUNS as u64));
+                } else {
+                    for e in entries.iter().rev() {
+                        let child = wide(le32(e, 4)?, u32::from(le16(e, 8)?));
+                        todo.push((child, depth.saturating_sub(1)));
                     }
                 }
-            } else {
-                for e in entries.iter().rev() {
-                    let child = wide(le32(e, 4)?, u32::from(le16(e, 8)?));
-                    todo.push((child, depth.saturating_sub(1)));
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         take(&root, depth, &mut todo)?;
         while let Some((block, want)) = todo.pop() {
             if block < vol.sb.first_data_block || block >= vol.sb.blocks || nodes.contains(&block) {
@@ -203,7 +202,9 @@ impl ExtentMap {
             return None;
         }
         let at = e.lblk.max(first);
-        Some(e.pblk.saturating_add(at.saturating_sub(e.lblk)).checked_div(ratio)?)
+        e.pblk
+            .saturating_add(at.saturating_sub(e.lblk))
+            .checked_div(ratio)
     }
 
     fn put(&mut self, e: Ext) {
@@ -301,7 +302,9 @@ impl ExtentMap {
                 // cluster the next extent starts in.
                 let mut stop = gap_end;
                 if stop.checked_rem(r) != Some(0)
-                    && self.cluster_of(r, stop.checked_div(r).unwrap_or(0)).is_some()
+                    && self
+                        .cluster_of(r, stop.checked_div(r).unwrap_or(0))
+                        .is_some()
                 {
                     stop = stop.checked_div(r).unwrap_or(0).saturating_mul(r);
                 }
@@ -384,7 +387,10 @@ impl ExtentMap {
             }
             let (a, b) = (e.lblk.max(from), e.end().min(to));
             if a > e.lblk {
-                kept.push(Ext { len: a.saturating_sub(e.lblk), ..e });
+                kept.push(Ext {
+                    len: a.saturating_sub(e.lblk),
+                    ..e
+                });
             }
             let removed = Ext {
                 lblk: a,
@@ -451,7 +457,10 @@ impl ExtentMap {
             let got = ctx
                 .alloc
                 .alloc_blocks(vol, ctx.txn, goal, r, Purpose::Metadata)?;
-            let block = got.first().map(|g| g.start).ok_or_else(|| other("node allocation"))?;
+            let block = got
+                .first()
+                .map(|g| g.start)
+                .ok_or_else(|| other("node allocation"))?;
             pool.push(block);
             fresh.insert(block);
             self.delta = self.delta.saturating_add(1);
@@ -473,11 +482,8 @@ impl ExtentMap {
         let block_len = to_usize(vol.block_len())?;
         let mut blocks = pool.into_iter();
         // The entries of the level being built: key, bytes of the entry.
-        let mut level: Vec<(u64, [u8; 12])> = self
-            .list
-            .iter()
-            .map(|e| (e.lblk, leaf_entry(e)))
-            .collect();
+        let mut level: Vec<(u64, [u8; 12])> =
+            self.list.iter().map(|e| (e.lblk, leaf_entry(e))).collect();
         for (depth, n) in sizes.iter().enumerate() {
             let mut upper = Vec::with_capacity(*n);
             for chunk in level.chunks(max) {
@@ -499,21 +505,10 @@ impl ExtentMap {
             level = upper;
         }
         let depth = u16::try_from(sizes.len()).map_err(|_| other("depth"))?;
-        let root = node_bytes(
-            60,
-            ROOT_ENTRIES,
-            depth,
-            level.iter().map(|c| c.1),
-            None,
-        )?;
+        let root = node_bytes(60, ROOT_ENTRIES, depth, level.iter().map(|c| c.1), None)?;
         ino.block_mut()?.copy_from_slice(&root);
         self.dirty = false;
         Ok(())
-    }
-
-    /// The blocks the tree itself uses besides the root.
-    pub fn node_blocks(&self) -> &[u64] {
-        &self.nodes
     }
 }
 

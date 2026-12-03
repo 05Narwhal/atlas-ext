@@ -76,7 +76,13 @@ impl WInode {
 
     /// A new inode: zeros but for what it is given. The caller sets its
     /// contents, then stores it.
-    pub fn fresh(vol: &Volume, number: u32, mode: u16, generation: u32, now: Timestamp) -> Result<Self> {
+    pub fn fresh(
+        vol: &Volume,
+        number: u32,
+        mode: u16,
+        generation: u32,
+        now: Timestamp,
+    ) -> Result<Self> {
         let size = to_usize(u64::from(vol.sb.inode_size))?;
         let mut me = Self {
             number,
@@ -89,7 +95,10 @@ impl WInode {
         if size > CORE {
             // As much as the volume asks of new inodes, at least the fields
             // used here.
-            me.put16(0x80, EXTRA.min(u16::try_from(size.saturating_sub(CORE)).unwrap_or(0)))?;
+            me.put16(
+                0x80,
+                EXTRA.min(u16::try_from(size.saturating_sub(CORE)).unwrap_or(0)),
+            )?;
         }
         me.reseed(vol);
         me.set_times(now, true)?;
@@ -133,10 +142,6 @@ impl WInode {
 
     pub fn mode(&self) -> u16 {
         le16(&self.raw, 0).unwrap_or(0)
-    }
-
-    pub fn set_mode(&mut self, v: u16) -> Result<()> {
-        self.put16(0, v)
     }
 
     pub fn set_owner(&mut self, uid: u32, gid: u32) -> Result<()> {
@@ -223,11 +228,6 @@ impl WInode {
         self.put16(0x74, high)
     }
 
-    pub fn xattr_block(&self) -> u64 {
-        u64::from(le32(&self.raw, 0x68).unwrap_or(0))
-            | (u64::from(le16(&self.raw, 0x76).unwrap_or(0)) << 32)
-    }
-
     /// Sets the times as they stand: `all` sets the creation time too.
     pub fn set_times(&mut self, now: Timestamp, all: bool) -> Result<()> {
         self.set_time(0x10, 0x88, now)?;
@@ -239,18 +239,13 @@ impl WInode {
         Ok(())
     }
 
-    pub fn set_atime(&mut self, now: Timestamp) -> Result<()> {
-        self.set_time(8, 0x8C, now)
-    }
-
-    pub fn set_mtime(&mut self, now: Timestamp) -> Result<()> {
-        self.set_time(0x10, 0x88, now)
-    }
-
     /// Writes seconds, and the extra word where the inode has one: two bits of
     /// epoch above 30 bits of nanoseconds.
     fn set_time(&mut self, at: usize, extra_at: usize, t: Timestamp) -> Result<()> {
-        let secs = t.unix_seconds();
+        // The format reaches from 1901 to 2446; anything outside is held at its edge.
+        let secs = t
+            .unix_seconds()
+            .clamp(-(1i64 << 31), (1i64 << 31) + (3i64 << 32) + 0xFFFF_FFFF);
         let low = u32::try_from(secs & 0xFFFF_FFFF).unwrap_or(0);
         // The low 32 bits as a signed number, and what is left above them.
         let signed = i64::from(low.cast_signed());
