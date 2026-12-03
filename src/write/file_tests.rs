@@ -338,3 +338,63 @@ fn a_damaged_attribute_area_is_refused() {
     area[12..16].copy_from_slice(&40u32.to_le_bytes());
     assert!(parse(&area).is_err());
 }
+
+#[test]
+fn an_extent_on_the_volumes_own_blocks_is_refused() {
+    for name in ["groups", "plain", "k4", "cluster"] {
+        let bed = Bed::new(name);
+        let n = bed.new_file();
+        bed.edit(n, |f, ctx, t| f.write_at(ctx, t, 0, b"data", stamp(1)))
+            .unwrap();
+        let (vol, alloc) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+        let table = vol.group(0).unwrap().inode_table;
+        let bitmap = vol.group(vol.sb.groups - 1).unwrap().inode_table;
+        for victim in [table, bitmap, 0, 1] {
+            let mut txn = Txn::new();
+            let ctx = Ctx {
+                vol: &vol,
+                alloc: &alloc,
+                txn: &mut txn,
+            };
+            let mut ino = WInode::load(ctx.vol, ctx.txn, n).unwrap();
+            // The first extent's physical start, low word.
+            let at = 12 + 8;
+            ino.block_mut().unwrap()[at..at + 4]
+                .copy_from_slice(&u32::try_from(victim).unwrap().to_le_bytes());
+            assert!(
+                File::open(&ctx, ino).is_err(),
+                "{name}: block {victim} was accepted"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_files_and_folders_are_opened() {
+    let bed = Bed::new("groups");
+    let n = bed.new_file();
+    let (vol, alloc) = open(Arc::clone(&bed.target) as Arc<dyn BlockTarget>).unwrap();
+    let mut txn = Txn::new();
+    let ctx = Ctx {
+        vol: &vol,
+        alloc: &alloc,
+        txn: &mut txn,
+    };
+    let mut ino = WInode::load(ctx.vol, ctx.txn, n).unwrap();
+    for mode in [0o120_777u16, 0o060_000, 0o010_000, 0o140_000, 0] {
+        ino.set_mode(mode).unwrap();
+        assert!(File::open(&ctx, ino.clone()).is_err(), "{mode:o}");
+    }
+    ino.set_mode(0o100_644).unwrap();
+    assert!(File::open(&ctx, ino.clone()).is_ok());
+    // A regular-looking journal or bad-blocks inode, and a file nothing links.
+    for reserved in [1u32, 3, 7, 8] {
+        let mut low = WInode::fresh(ctx.vol, reserved, 0o100_644, 1, stamp(1)).unwrap();
+        low.set_links(1).unwrap();
+        assert!(File::open(&ctx, low).is_err(), "inode {reserved}");
+    }
+    let mut dead = ino.clone();
+    dead.set_links(0).unwrap();
+    assert!(File::open(&ctx, dead).is_err());
+    assert!(File::open_folder(&ctx, ino).is_err());
+}

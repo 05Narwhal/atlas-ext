@@ -67,7 +67,11 @@ fn path(per: u64, lblk: u64) -> Result<(usize, Vec<usize>)> {
 
 fn checked(ctx: &Ctx<'_>, ptr: u32) -> Result<u32> {
     let p = u64::from(ptr);
-    if ptr != 0 && (p < ctx.vol.sb.first_data_block || p >= ctx.vol.sb.blocks) {
+    if ptr != 0
+        && (p < ctx.vol.sb.first_data_block
+            || p >= ctx.vol.sb.blocks
+            || ctx.on_structures(p..p.saturating_add(1))?)
+    {
         return Err(invalid("block map pointer", p));
     }
     Ok(ptr)

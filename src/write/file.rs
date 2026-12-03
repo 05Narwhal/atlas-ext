@@ -41,7 +41,24 @@ fn forget(ctx: &Ctx<'_>, from: u64, count: u64) {
 }
 
 impl File {
+    /// A regular file.
     pub fn open(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        Self::open_kind(ctx, ino, 0x8000)
+    }
+
+    /// A folder, for the folder writer: its blocks are a file's blocks.
+    pub fn open_folder(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        Self::open_kind(ctx, ino, 0x4000)
+    }
+
+    fn open_kind(ctx: &Ctx<'_>, ino: WInode, kind: u16) -> Result<Self> {
+        // Anything else keeps something other than a block map in `i_block`.
+        let reserved = ino.number < ctx.vol.sb.first_inode && ino.number != 2;
+        if ino.mode() & 0xF000 != kind || reserved || ino.links() == 0 {
+            return Err(Error::Unsupported(
+                "not a file or folder this can change".into(),
+            ));
+        }
         let kind = if ino.is(flags::INLINE_DATA) {
             Kind::Inline
         } else if ino.is(flags::EXTENTS) {
@@ -126,7 +143,7 @@ impl File {
 
     /// Replaces the inline data, keeping other attributes. `false` when it
     /// does not fit.
-    fn set_inline(&mut self, vol: &crate::Volume, data: &[u8]) -> Result<bool> {
+    fn set_inline(&mut self, data: &[u8]) -> Result<bool> {
         let mut entries = ibody::parse(self.ino.tail())?;
         let old = entries.iter().position(Entry::is_data);
         let head = data.get(..INLINE_BLOCK.min(data.len())).unwrap_or_default();
@@ -155,7 +172,7 @@ impl File {
         if let Some(dst) = block.get_mut(..head.len()) {
             dst.copy_from_slice(head);
         }
-        self.ino.set_size(vol, data.len() as u64)?;
+        self.ino.set_size(data.len() as u64)?;
         Ok(true)
     }
 
@@ -179,17 +196,38 @@ impl File {
         } else {
             Kind::Pointers(PointerMap::new())
         };
-        self.ino.set_size(ctx.vol, 0)?;
+        self.ino.set_size(0)?;
         self.write_blocks(ctx, target, 0, &data)?;
         let _ = now;
         Ok(())
     }
 
     fn goal(&self, ctx: &Ctx<'_>, before: u64) -> Result<u64> {
-        let last = self
-            .runs(ctx, 0, before)?
-            .last()
-            .map(|e| e.pblk.saturating_add(e.len));
+        // Just after the nearest block before the write.
+        let last = match &self.kind {
+            Kind::Extents(m) => {
+                let i = m.list.partition_point(|e| e.lblk < before);
+                i.checked_sub(1).and_then(|p| m.list.get(p)).map(|e| {
+                    e.pblk
+                        .saturating_add(before.min(e.end()).saturating_sub(e.lblk))
+                })
+            }
+            Kind::Pointers(_) => {
+                let mut found = None;
+                for back in 1..=32u64 {
+                    let Some(at) = before.checked_sub(back) else {
+                        break;
+                    };
+                    let p = PointerMap::get(ctx, &self.ino, at)?;
+                    if p != 0 {
+                        found = Some(p.saturating_add(1));
+                        break;
+                    }
+                }
+                found
+            }
+            Kind::Inline => None,
+        };
         match last {
             Some(g) => Ok(g),
             None => ctx.alloc.goal_of(ctx.vol, self.ino.number),
@@ -320,7 +358,7 @@ impl File {
                 let flags_now = self.ino.flags();
                 self.ino
                     .set_flags((flags_now & !flags::EXTENTS) | flags::INLINE_DATA)?;
-                if self.set_inline(ctx.vol, &all)? {
+                if self.set_inline(&all)? {
                     self.kind = Kind::Inline;
                     self.touch(now)?;
                     return Ok(());
@@ -337,7 +375,7 @@ impl File {
                 all.get_mut(at..at.saturating_add(data.len()))
                     .ok_or_else(|| other("file data"))?
                     .copy_from_slice(data);
-                if self.set_inline(ctx.vol, &all)? {
+                if self.set_inline(&all)? {
                     self.touch(now)?;
                     return Ok(());
                 }
@@ -349,7 +387,7 @@ impl File {
         }
         self.write_blocks(ctx, target, offset, data)?;
         if end > old {
-            self.ino.set_size(ctx.vol, end)?;
+            self.ino.set_size(end)?;
         }
         self.touch(now)
     }
@@ -407,7 +445,7 @@ impl File {
             if to_usize(size)? <= cap {
                 let mut all = self.inline_bytes()?;
                 all.resize(to_usize(size)?, 0);
-                if self.set_inline(ctx.vol, &all)? {
+                if self.set_inline(&all)? {
                     return self.touch(now);
                 }
             }
@@ -426,7 +464,7 @@ impl File {
             }
             self.zero_tail(ctx, target, size)?;
         }
-        self.ino.set_size(ctx.vol, size)?;
+        self.ino.set_size(size)?;
         self.touch(now)
     }
 
@@ -450,7 +488,7 @@ impl File {
             all.get_mut(to_usize(offset)?..to_usize(end)?)
                 .ok_or_else(|| other("file data"))?
                 .fill(0);
-            self.set_inline(ctx.vol, &all)?;
+            self.set_inline(&all)?;
             return self.touch(now);
         }
         let bs = Self::block_len(ctx);

@@ -21,10 +21,13 @@ const CORE: usize = 128;
 /// Extra fields written to a new inode: up to and including the project id.
 const EXTRA: u16 = 32;
 
+#[derive(Clone)]
 pub(crate) struct WInode {
     pub number: u32,
     raw: Vec<u8>,
     csum: bool,
+    /// Folders keep their size in two words, as files do.
+    largedir: bool,
     /// Where checksums start, from the number and the generation.
     seed: u32,
 }
@@ -60,6 +63,7 @@ impl WInode {
             number,
             raw,
             csum: vol.sb.metadata_csum(),
+            largedir: vol.sb.has_incompat(crate::sb::incompat::LARGEDIR),
             seed: 0,
         };
         me.reseed(vol);
@@ -88,6 +92,7 @@ impl WInode {
             number,
             raw: vec![0u8; size],
             csum: vol.sb.metadata_csum(),
+            largedir: vol.sb.has_incompat(crate::sb::incompat::LARGEDIR),
             seed: 0,
         };
         me.put16(0, mode)?;
@@ -144,6 +149,10 @@ impl WInode {
         le16(&self.raw, 0).unwrap_or(0)
     }
 
+    pub fn set_mode(&mut self, v: u16) -> Result<()> {
+        self.put16(0, v)
+    }
+
     pub fn set_owner(&mut self, uid: u32, gid: u32) -> Result<()> {
         let [a, b, c, d] = uid.to_le_bytes();
         let [e, f, g, h] = gid.to_le_bytes();
@@ -169,18 +178,18 @@ impl WInode {
         let lo = u64::from(le32(&self.raw, 4).unwrap_or(0));
         // Folders keep their length in the low word unless `largedir` is on:
         // the reader knows; here only files use the high word.
-        if self.mode() & 0xF000 == 0x8000 {
+        let kind = self.mode() & 0xF000;
+        if kind == 0x8000 || (kind == 0x4000 && self.largedir) {
             lo | (u64::from(le32(&self.raw, 0x6C).unwrap_or(0)) << 32)
         } else {
             lo
         }
     }
 
-    pub fn set_size(&mut self, vol: &Volume, size: u64) -> Result<()> {
+    pub fn set_size(&mut self, size: u64) -> Result<()> {
         let [a, b, c, d, e, f, g, h] = size.to_le_bytes();
         let kind = self.mode() & 0xF000;
-        let wide = kind == 0x8000
-            || (kind == 0x4000 && vol.sb.has_incompat(crate::sb::incompat::LARGEDIR));
+        let wide = kind == 0x8000 || (kind == 0x4000 && self.largedir);
         if !wide && (e, f, g, h) != (0, 0, 0, 0) {
             return Err(invalid("size of an inode", size));
         }

@@ -47,6 +47,10 @@ impl Ext {
         self.lblk.saturating_add(self.len)
     }
 
+    fn end_on_disk(&self) -> u64 {
+        self.pblk.saturating_add(self.len)
+    }
+
     fn longest(&self) -> u64 {
         if self.unwritten {
             UNWRITTEN_MAX
@@ -148,7 +152,7 @@ impl ExtentMap {
                                 .pblk
                                 .checked_add(len)
                                 .is_some_and(|e| e <= vol.sb.blocks);
-                        if !ok {
+                        if !ok || ctx.on_structures(ext.pblk..ext.end_on_disk())? {
                             return Err(invalid("extent", ext.lblk));
                         }
                         list.push(ext);
@@ -166,7 +170,11 @@ impl ExtentMap {
             };
         take(&root, depth, &mut todo)?;
         while let Some((block, want)) = todo.pop() {
-            if block < vol.sb.first_data_block || block >= vol.sb.blocks || nodes.contains(&block) {
+            if block < vol.sb.first_data_block
+                || block >= vol.sb.blocks
+                || nodes.contains(&block)
+                || ctx.on_structures(block..block.saturating_add(1))?
+            {
                 return Err(invalid("extent node address", block));
             }
             if nodes.len() >= MAX_RUNS {

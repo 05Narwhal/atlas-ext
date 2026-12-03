@@ -120,3 +120,23 @@ impl Ctx<'_> {
         Ok(())
     }
 }
+
+impl Ctx<'_> {
+    /// Whether any block of `range` is one of the volume's own: a superblock
+    /// or descriptor copy, a bitmap, an inode table. File data and tree nodes
+    /// never go there, whatever a damaged tree says.
+    pub fn on_structures(&self, range: std::ops::Range<u64>) -> Result<bool> {
+        let sb = &self.vol.sb;
+        let mut at = range.start;
+        while at < range.end {
+            let g = layout::group_of(sb, at)?;
+            let blocks = layout::group_blocks(sb, g)?;
+            let piece = at..range.end.min(blocks.end);
+            if self.alloc.layout.is_metadata(sb, &piece)? {
+                return Ok(true);
+            }
+            at = piece.end.max(at.saturating_add(1));
+        }
+        Ok(false)
+    }
+}
