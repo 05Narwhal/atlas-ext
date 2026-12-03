@@ -17,13 +17,15 @@ println!("{}", volume.info().name);
 
 | Area | Supported |
 |---|---|
-| Layout | 1 KiB to 64 KiB blocks, `flex_bg`, `meta_bg`, `64bit`, `bigalloc`, sparse superblocks |
-| File data | extent trees at every depth, unwritten extents, ext2/3 indirect blocks, holes, inline data |
-| Folders | linear, htree (legacy, half-MD4 and TEA hashes, signed and unsigned, `largedir`), inline, casefold |
-| Metadata | nanosecond and post-2038 times, xattrs in the inode, in blocks and in value inodes, fast and slow symbolic links, the orphan list |
+| Layout | 1 KiB and 4 KiB blocks, `flex_bg`, `meta_bg`, `64bit`, sparse superblocks |
+| File data | extent trees (depth 0 to 2 exercised), unwritten extents, ext2/3 indirect blocks, holes, inline data |
+| Folders | linear, htree (legacy, half-MD4 and TEA hashes, signed and unsigned), inline, casefold |
+| Metadata | nanosecond and post-2038 times, xattrs in the inode and in blocks, fast and slow symbolic links |
 | Integrity | `metadata_csum` (CRC32C) and `gdt_csum` checked on read |
 | Journal | a volume that needs recovery is read through an in-memory JBD2 replay (checksums v2 and v3, revokes, escaped blocks); nothing is written |
 | Disk strip | file extents and the allocation map |
+
+Read by the code but not yet exercised on a real image: `bigalloc`, block sizes other than 1 and 4 KiB, `largedir`, attribute values in their own inodes, `mmp` and the orphan list.
 
 Not supported: writing, encrypted files and folders, external journals, fast-commit replay, and volumes with incompatible features the crate does not know (they do not mount). POSIX ACLs are returned in their on-disk form.
 

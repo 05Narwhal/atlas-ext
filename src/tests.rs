@@ -325,6 +325,16 @@ fn name_hashes_match_debugfs() {
 
 #[test]
 fn folding_matches_equivalent_spellings() {
+    // `debugfs dx_hash -c -e utf8` gives "etude" with and without a soft
+    // hyphen this one hash: default ignorables are removed.
+    let seed = [0x0701_448a, 0xca4f_1511, 0x245d_e1bf, 0xbaf9_8e24];
+    for name in ["e\u{ad}tude", "etude", "E\u{ad}TUDE"] {
+        assert_eq!(
+            hash::hash(hash::HALF_MD4, seed, &fold(name.as_bytes())),
+            Some((0x593b_f73c, 0x89d7_2814)),
+            "{name}"
+        );
+    }
     assert_eq!(fold("Straße".as_bytes()), fold("STRASSE".as_bytes()));
     assert_eq!(
         fold("É\u{AD}tude".as_bytes()),
