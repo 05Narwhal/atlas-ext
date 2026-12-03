@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::Timestamp;
-use atlas_fs_core::io::block::BlockTarget;
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemTarget};
 
 use super::Ctx;
 use super::alloc::Allocator;
@@ -486,4 +486,98 @@ pub fn dir_fill(
         gone: false,
     }];
     Ok((listing(&dirs), full, levels))
+}
+
+/// A volume with a hashed folder `many` in its root, as a fuzzing seed.
+pub fn hashed_seed(image: Vec<u8>) -> Result<Vec<u8>> {
+    let target = Arc::new(MemTarget::new(image));
+    let mut w = Writer::open(Arc::clone(&target) as Arc<dyn BlockTarget>)?;
+    w.run(|ctx, _| {
+        let many = with(ctx, ROOT, |d, ctx| {
+            d.make_folder(ctx, b"many", &new_folder(3), now())
+        })?;
+        with(ctx, many, |d, ctx| {
+            for i in 0..160u32 {
+                let name = format!("entry-number-{i:04}");
+                let target = Target {
+                    inode: 11,
+                    file_type: FT_FILE,
+                };
+                d.insert(ctx, name.as_bytes(), target, now())?;
+            }
+            Ok(())
+        })
+    })?;
+    drop(w);
+    let mut out = vec![0u8; usize::try_from(target.len()).map_err(|_| other("seed"))?];
+    target.read_at(0, &mut out)?;
+    Ok(out)
+}
+
+/// Opens arbitrary bytes for writing and, as the last bytes of the input say,
+/// changes folders: any inode asked for as one, the root and what it holds.
+/// Nothing may panic or hang.
+pub fn fuzz_dirs(data: &[u8]) {
+    let target = Arc::new(MemTarget::new(data.to_vec()));
+    let Ok(mut w) = Writer::open(target) else {
+        return;
+    };
+    let mut known = vec![ROOT];
+    let root = w.run(|ctx, _| with(ctx, ROOT, |d, ctx| d.entries(ctx)));
+    known.extend(
+        root.unwrap_or_default()
+            .iter()
+            .filter(|(_, t)| t.file_type == FT_DIR || t.file_type == 0)
+            .take(8)
+            .map(|(_, t)| t.inode),
+    );
+    let script = data
+        .get(data.len().saturating_sub(192)..)
+        .unwrap_or_default();
+    let inodes = w.vol.sb.inodes.max(1);
+    for &[op, a, b, c, d, e] in script.as_chunks::<6>().0 {
+        let any = u32::from_le_bytes([b, c, 0, 0]) % inodes;
+        let folder = if a < 230 {
+            let at = usize::from(a) % known.len().max(1);
+            known.get(at).copied().unwrap_or(ROOT)
+        } else {
+            any.saturating_add(1)
+        };
+        let mut name = format!("f{c}-{d}-é");
+        name.push_str(&"y".repeat(usize::from(e)));
+        let made = w.run(|ctx, _| {
+            let mut dir = Folder::open(ctx, folder)?;
+            let mut made = None;
+            match op & 7 {
+                0..=2 => {
+                    for k in 0..=(op >> 3) {
+                        let name = format!("{k}{name}");
+                        let target = Target {
+                            inode: any.saturating_add(1),
+                            file_type: FT_FILE,
+                        };
+                        dir.insert(ctx, name.as_bytes(), target, now())?;
+                    }
+                }
+                3 | 7 => {
+                    let listed = dir.entries(ctx)?;
+                    let at = usize::from(d) % listed.len().max(1);
+                    for (name, _) in listed.iter().skip(at).take(usize::from(op >> 3) + 1) {
+                        dir.remove(ctx, name, now())?;
+                    }
+                }
+                4 => made = Some(dir.make_folder(ctx, name.as_bytes(), &new_folder(1), now())?),
+                5 => dir.set_parent(ctx, any.saturating_add(1), now())?,
+                _ => {
+                    let _ = dir.find(ctx, name.as_bytes())?;
+                }
+            }
+            dir.finish(ctx)?;
+            Ok(made)
+        });
+        if let Ok(Some(n)) = made {
+            known.push(n);
+        }
+    }
+    let _ = w.alloc.check_allocation(&w.vol);
 }

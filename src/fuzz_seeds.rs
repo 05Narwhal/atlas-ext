@@ -108,4 +108,10 @@ fn write_crate_fuzz_seeds() {
     for (name, image) in volumes() {
         std::fs::write(root.join(name), image).expect("write seed");
     }
+    // Volumes with a hashed folder, for the folder writer.
+    for name in ["ind", "plain", "nft", "cf", "inl", "k4"] {
+        let image = crate::test_image::fixture(name);
+        let seeded = crate::write::dir_probe::hashed_seed(image).expect("hashed seed");
+        std::fs::write(root.join(format!("hashed-{name}")), seeded).expect("write seed");
+    }
 }
