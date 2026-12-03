@@ -175,6 +175,19 @@ impl Volume {
         cache.insert(number, data);
     }
 
+    /// Forgets the cached blocks `from..from + count`.
+    fn drop_range(&self, from: u64, count: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let to = from.saturating_add(count);
+        if usize::try_from(count).unwrap_or(usize::MAX) > cache.len() {
+            cache.retain(|&k, _| k < from || k >= to);
+        } else {
+            for n in from..to {
+                cache.remove(&n);
+            }
+        }
+    }
+
     /// Forgets a cached block whose contents are no longer known.
     fn drop_cached(&self, number: u64) {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);

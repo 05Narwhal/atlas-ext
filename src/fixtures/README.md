@@ -9,3 +9,6 @@
 - `groups`: ext4 with sixteen small block groups, several with no bitmaps written yet, for the allocator.
 - `cluster`: the same with `bigalloc` (4 KiB clusters), where the superblock is not in the first block of its group.
 - `plain`: block groups without any metadata checksum, so the fuzzer can change the structures the allocator reads.
+- `ind`: ext2 with 1 KiB blocks and four groups: block maps, for the file writer.
+- `k4`: ext4 with 4 KiB blocks and no journal.
+- `inl`: ext4 with `inline_data` and 256-byte inodes, 1 KiB blocks.

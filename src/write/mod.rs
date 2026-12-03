@@ -9,7 +9,12 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod alloc;
+mod blockmap;
 mod desc;
+mod extent;
+mod file;
+mod ibody;
+mod inode;
 mod layout;
 pub(crate) mod txn;
 mod verify;
@@ -17,6 +22,8 @@ mod verify;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod probe;
+#[cfg(test)]
+mod file_tests;
 #[cfg(test)]
 mod tests;
 
@@ -74,4 +81,38 @@ pub(crate) fn open(target: Arc<dyn BlockTarget>) -> Result<(Volume, alloc::Alloc
     let vol = Volume::new(target, sb);
     let alloc = alloc::Allocator::open(&vol)?;
     Ok((vol, alloc))
+}
+
+/// What one operation works with: the volume, its allocator and the
+/// transaction the operation's metadata goes into.
+pub(crate) struct Ctx<'a> {
+    pub vol: &'a Volume,
+    pub alloc: &'a alloc::Allocator,
+    pub txn: &'a mut txn::Txn,
+}
+
+impl Ctx<'_> {
+    /// Turns on a read-only-compatible feature in the superblock.
+    pub fn set_ro_compat(&mut self, bit: u32) -> Result<()> {
+        let sb = &self.vol.sb;
+        let at = usize::try_from(crate::sb::SB_OFFSET.checked_rem(self.vol.block_len()).unwrap_or(0))
+            .map_err(|_| crate::bytes::other("superblock"))?;
+        let block = sb.superblock_block();
+        let raw = self
+            .txn
+            .edit(self.vol, block)?
+            .get_mut(at..at.saturating_add(crate::sb::SB_LEN))
+            .ok_or_else(|| crate::bytes::other("superblock"))?;
+        let now = crate::bytes::le32(raw, 0x64)? | bit;
+        raw.get_mut(0x64..0x68)
+            .ok_or_else(|| crate::bytes::other("superblock"))?
+            .copy_from_slice(&now.to_le_bytes());
+        if sb.metadata_csum() {
+            let sum = crate::crc::crc32c(!0, crate::bytes::slice(raw, 0, 0x3FC)?);
+            raw.get_mut(0x3FC..0x400)
+                .ok_or_else(|| crate::bytes::other("superblock"))?
+                .copy_from_slice(&sum.to_le_bytes());
+        }
+        Ok(())
+    }
 }
