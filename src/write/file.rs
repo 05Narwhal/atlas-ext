@@ -114,7 +114,7 @@ impl File {
     }
 
     /// Bytes of inline data the inode can hold, given its other attributes.
-    fn inline_capacity(&self) -> Result<usize> {
+    pub(super) fn inline_capacity(&self) -> Result<usize> {
         let mut entries = ibody::parse(self.ino.tail())?;
         entries.retain(|e| !e.is_data());
         let room = self.ino.tail().len();
@@ -126,7 +126,7 @@ impl File {
     }
 
     /// The inline data as it is.
-    fn inline_bytes(&self) -> Result<Vec<u8>> {
+    pub(super) fn inline_bytes(&self) -> Result<Vec<u8>> {
         let mut out = self.ino.block().to_vec();
         for e in ibody::parse(self.ino.tail())? {
             if e.is_data() {
@@ -143,7 +143,7 @@ impl File {
 
     /// Replaces the inline data, keeping other attributes. `false` when it
     /// does not fit.
-    fn set_inline(&mut self, data: &[u8]) -> Result<bool> {
+    pub(super) fn set_inline(&mut self, data: &[u8]) -> Result<bool> {
         let mut entries = ibody::parse(self.ino.tail())?;
         let old = entries.iter().position(Entry::is_data);
         let head = data.get(..INLINE_BLOCK.min(data.len())).unwrap_or_default();
@@ -184,6 +184,14 @@ impl File {
         now: Timestamp,
     ) -> Result<()> {
         let data = self.inline_bytes()?;
+        self.drop_inline(ctx)?;
+        self.write_blocks(ctx, target, 0, &data)?;
+        let _ = now;
+        Ok(())
+    }
+
+    /// Forgets the inline data: an empty file with a block map remains.
+    pub(super) fn drop_inline(&mut self, ctx: &Ctx<'_>) -> Result<()> {
         let mut entries = ibody::parse(self.ino.tail())?;
         entries.retain(|e| !e.is_data());
         ibody::serialize(self.ino.tail_mut()?, &entries)?;
@@ -196,10 +204,65 @@ impl File {
         } else {
             Kind::Pointers(PointerMap::new())
         };
-        self.ino.set_size(0)?;
-        self.write_blocks(ctx, target, 0, &data)?;
-        let _ = now;
-        Ok(())
+        self.ino.set_size(0)
+    }
+
+    /// Keeps `data` inside the inode of a file that has no blocks. `false`,
+    /// and nothing changed, when it does not fit.
+    pub(super) fn start_inline(&mut self, data: &[u8]) -> Result<bool> {
+        let before = self.ino.flags();
+        self.ino
+            .set_flags((before & !flags::EXTENTS) | flags::INLINE_DATA)?;
+        if self.set_inline(data)? {
+            self.kind = Kind::Inline;
+            return Ok(true);
+        }
+        self.ino.set_flags(before)?;
+        Ok(false)
+    }
+
+    /// The volume block behind block `lblk`; `None` for a hole. For folders,
+    /// whose blocks must all hold what was written.
+    pub(super) fn physical(&self, ctx: &Ctx<'_>, lblk: u64) -> Result<Option<u64>> {
+        let runs = self.runs(ctx, lblk, lblk.saturating_add(1))?;
+        let Some(run) = runs.first() else {
+            return Ok(None);
+        };
+        if run.unwritten {
+            return Err(invalid("an unwritten folder block", lblk));
+        }
+        Ok(Some(run.pblk.saturating_add(lblk.saturating_sub(run.lblk))))
+    }
+
+    /// Maps one more block at the end of a folder and counts it in the size.
+    /// The caller stages the block's contents.
+    pub(super) fn append_block(&mut self, ctx: &mut Ctx<'_>) -> Result<u64> {
+        let bs = Self::block_len(ctx);
+        let size = self.size();
+        if size.checked_rem(bs) != Some(0) {
+            return Err(invalid("directory size", size));
+        }
+        let lblk = size.checked_div(bs).unwrap_or(0);
+        let grown = size.saturating_add(bs);
+        if grown > u64::from(u32::MAX) && !ctx.vol.sb.has_incompat(incompat::LARGEDIR) {
+            return Err(Error::NoSpace {
+                needed: 1,
+                free: 0,
+                what: "folder full",
+            });
+        }
+        let goal = self.goal(ctx, lblk)?;
+        match &mut self.kind {
+            Kind::Extents(m) => {
+                m.map_range(ctx, lblk, 1, goal)?;
+            }
+            Kind::Pointers(m) => {
+                m.map_range(ctx, &mut self.ino, lblk, 1, goal)?;
+            }
+            Kind::Inline => return Err(other("a block for an inline folder")),
+        }
+        self.ino.set_size(grown)?;
+        Ok(lblk)
     }
 
     fn goal(&self, ctx: &Ctx<'_>, before: u64) -> Result<u64> {
@@ -355,15 +418,10 @@ impl File {
                 all.get_mut(to_usize(offset)?..)
                     .ok_or_else(|| other("file data"))?
                     .copy_from_slice(data);
-                let flags_now = self.ino.flags();
-                self.ino
-                    .set_flags((flags_now & !flags::EXTENTS) | flags::INLINE_DATA)?;
-                if self.set_inline(&all)? {
-                    self.kind = Kind::Inline;
+                if self.start_inline(&all)? {
                     self.touch(now)?;
                     return Ok(());
                 }
-                self.ino.set_flags(flags_now)?;
             }
         }
         if matches!(self.kind, Kind::Inline) {
@@ -392,7 +450,7 @@ impl File {
         self.touch(now)
     }
 
-    fn touch(&mut self, now: Timestamp) -> Result<()> {
+    pub(super) fn touch(&mut self, now: Timestamp) -> Result<()> {
         self.ino.set_times(now, false)?;
         self.ino.bump_version()
     }
@@ -457,8 +515,9 @@ impl File {
         if size < old {
             let bs = Self::block_len(ctx);
             let keep = size.div_ceil(bs);
+            let folder = self.ino.mode() & 0xF000 == 0x4000;
             match &mut self.kind {
-                Kind::Extents(m) => m.unmap_range(ctx, keep, END)?,
+                Kind::Extents(m) => m.unmap_range(ctx, keep, END, folder)?,
                 Kind::Pointers(m) => m.unmap_range(ctx, &mut self.ino, keep, END)?,
                 Kind::Inline => {}
             }
@@ -518,8 +577,9 @@ impl File {
             }
         }
         if first_whole < last_whole {
+            let folder = self.ino.mode() & 0xF000 == 0x4000;
             match &mut self.kind {
-                Kind::Extents(m) => m.unmap_range(ctx, first_whole, last_whole)?,
+                Kind::Extents(m) => m.unmap_range(ctx, first_whole, last_whole, folder)?,
                 Kind::Pointers(m) => m.unmap_range(ctx, &mut self.ino, first_whole, last_whole)?,
                 Kind::Inline => {}
             }

@@ -250,6 +250,7 @@ impl PointerMap {
         if from >= to {
             return Ok(());
         }
+        let folder = ino.mode() & 0xF000 == 0x4000;
         let per = Self::per(ctx);
         let mut data: Vec<u64> = Vec::new();
         let mut meta: Vec<u64> = Vec::new();
@@ -294,7 +295,8 @@ impl PointerMap {
                 end = end.saturating_add(1);
                 i = i.saturating_add(1);
             }
-            ctx.alloc.free_blocks(ctx.vol, ctx.txn, first..end, false)?;
+            ctx.alloc
+                .free_blocks(ctx.vol, ctx.txn, first..end, folder)?;
         }
         for b in meta {
             ctx.alloc

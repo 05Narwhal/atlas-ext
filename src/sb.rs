@@ -13,6 +13,7 @@ pub(crate) const SB_LEN: usize = 1024;
 const MAGIC: u16 = 0xEF53;
 
 pub(crate) mod compat {
+    pub const DIR_INDEX: u32 = 0x20;
     pub const HAS_JOURNAL: u32 = 0x4;
     pub const SPARSE_SUPER2: u32 = 0x200;
     pub const ORPHAN_FILE: u32 = 0x1000;
@@ -110,6 +111,10 @@ pub(crate) struct Superblock {
     pub backup_groups: [u32; 2],
     pub hash_seed: [u32; 4],
     pub unsigned_hash: bool,
+    /// The hash new htree folders use.
+    pub def_hash_version: u8,
+    /// Casefold folders refuse names that are not valid UTF-8.
+    pub encoding_strict: bool,
     /// The seed every metadata checksum starts from.
     pub csum_seed: u32,
     pub free_inodes: u32,
@@ -307,6 +312,8 @@ impl Superblock {
             backup_groups: [le32(raw, 0x24C)?, le32(raw, 0x250)?],
             hash_seed,
             unsigned_hash: le32(raw, 0x160)? & 0x2 != 0,
+            def_hash_version: crate::bytes::u8_at(raw, 0xFC)?,
+            encoding_strict: incompat & incompat::CASEFOLD != 0 && le16(raw, 0x27E)? & 1 != 0,
             csum_seed,
         })
     }

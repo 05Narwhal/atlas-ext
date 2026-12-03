@@ -11,6 +11,7 @@
 pub(crate) mod alloc;
 mod blockmap;
 mod desc;
+mod dir;
 mod extent;
 mod file;
 mod ibody;
@@ -19,6 +20,8 @@ mod layout;
 pub(crate) mod txn;
 mod verify;
 
+#[cfg(test)]
+mod dir_tests;
 #[cfg(test)]
 mod file_tests;
 #[cfg(any(test, feature = "test-util"))]

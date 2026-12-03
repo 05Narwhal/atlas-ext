@@ -12,3 +12,5 @@
 - `ind`: ext2 with 1 KiB blocks and four groups: block maps, for the file writer.
 - `k4`: ext4 with 4 KiB blocks and no journal.
 - `inl`: ext4 with `inline_data` and 256-byte inodes, 1 KiB blocks.
+- `nft`: ext4 without the `filetype` byte in its entries.
+- `cf`: ext4 with `casefold`; the empty folder `/cf` was marked by `debugfs`.

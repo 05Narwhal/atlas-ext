@@ -380,7 +380,13 @@ impl ExtentMap {
     }
 
     /// Unmaps `[from, to)` and gives back the clusters nothing maps any more.
-    pub fn unmap_range(&mut self, ctx: &mut Ctx<'_>, from: u64, to: u64) -> Result<()> {
+    pub fn unmap_range(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        from: u64,
+        to: u64,
+        metadata: bool,
+    ) -> Result<()> {
         let to = to.min(END);
         if from >= to {
             return Ok(());
@@ -434,7 +440,7 @@ impl ExtentMap {
         self.delta = self
             .delta
             .saturating_sub(i64::try_from(free.len()).unwrap_or(0));
-        give_back(ctx, &free, r, false)
+        give_back(ctx, &free, r, metadata)
     }
 
     /// Writes the tree: the root into `ino`, the nodes into the transaction.
