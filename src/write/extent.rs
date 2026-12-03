@@ -468,9 +468,12 @@ impl ExtentMap {
         }
         let _ = gained;
         let surplus = pool.split_off(needed);
+        // A cluster that still holds a node the tree keeps stays taken.
+        let kept: BTreeSet<u64> = pool.iter().map(|b| b.checked_div(r).unwrap_or(0)).collect();
         let clusters: BTreeSet<u64> = surplus
             .iter()
             .map(|b| b.checked_div(r).unwrap_or(0))
+            .filter(|c| !kept.contains(c))
             .collect();
         self.delta = self
             .delta
