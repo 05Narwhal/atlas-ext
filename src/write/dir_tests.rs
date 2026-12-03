@@ -362,7 +362,15 @@ fn refused(lblk: u64, damage: impl Fn(&mut [u8])) {
     bed.target.read_at(at, &mut data).expect("read");
     damage(&mut data);
     bed.target.write_at(at, &data).expect("write");
-    let out = bed.folder(n, !0, |d, ctx| d.insert(ctx, b"another", SOME, now()));
+    // A damaged root stops every change; a damaged block of names stops
+    // whatever reads it.
+    let out = bed.folder(n, !0, |d, ctx| {
+        if lblk == 0 {
+            d.insert(ctx, b"another", SOME, now())
+        } else {
+            d.entries(ctx).map(|_| ())
+        }
+    });
     assert!(matches!(out, Err(Error::Corrupt(_))), "{:?}", out.err());
 }
 
@@ -409,7 +417,13 @@ fn a_checksum_that_does_not_fit_is_refused() {
         bed.target
             .write_at(at + 0x28, &[byte[0] ^ 1])
             .expect("write");
-        let out = bed.folder(n, !0, |d, ctx| d.insert(ctx, b"another", SOME, now()));
+        let out = bed.folder(n, !0, |d, ctx| {
+            if lblk == 0 {
+                d.insert(ctx, b"another", SOME, now())
+            } else {
+                d.entries(ctx).map(|_| ())
+            }
+        });
         assert!(matches!(out, Err(Error::Corrupt(_))), "{:?}", out.err());
     }
 }

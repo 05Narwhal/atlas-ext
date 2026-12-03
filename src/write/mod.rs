@@ -12,6 +12,9 @@ pub(crate) mod alloc;
 mod blockmap;
 mod desc;
 mod dir;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod dir_probe;
 mod extent;
 mod file;
 mod ibody;

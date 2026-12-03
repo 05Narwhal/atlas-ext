@@ -6,9 +6,9 @@
 //!
 //! Folder blocks are metadata: they are staged in the transaction, never
 //! written around it, so everything here reads through the transaction too. A
-//! folder is checked whole before its first change and refused if anything in
-//! it is not as it should be. After an error, drop the handle together with
-//! the transaction.
+//! folder's shape is checked before its first change and every block of names
+//! when it is read; what is not as it should be is refused, never repaired.
+//! After an error, drop the handle together with the transaction.
 
 use std::collections::BTreeSet;
 
@@ -696,7 +696,10 @@ impl Folder {
         Ok(out)
     }
 
-    /// Checks the whole folder, once.
+    /// Checks the folder's shape, once, before its first change: an inline
+    /// folder's records; otherwise that no block is missing or used twice, the
+    /// whole index, and `.` and `..`. A block of names is checked whenever it is
+    /// read, so none is changed unchecked.
     pub fn check(&mut self, ctx: &Ctx<'_>) -> Result<()> {
         if self.checked {
             return Ok(());
@@ -708,15 +711,28 @@ impl Folder {
             }
         } else {
             let count = self.blocks(ctx)?;
-            let mut used = BTreeSet::new();
-            for lblk in 0..count {
-                let at = self.physical(ctx, lblk)?;
-                if !used.insert(at) {
+            let mut next = 0u64;
+            let mut homes = Vec::new();
+            for run in self.file.runs(ctx, 0, count)? {
+                if run.lblk != next || run.unwritten {
+                    break;
+                }
+                next = run.end();
+                homes.push((run.pblk, run.len));
+            }
+            if next != count {
+                return Err(invalid("a hole or an unwritten block in a folder", next));
+            }
+            homes.sort_unstable();
+            let mut free_from = 0u64;
+            for (at, len) in homes {
+                if at < free_from {
                     return Err(invalid("a folder block used twice", at));
                 }
+                free_from = at.saturating_add(len);
             }
-            for lblk in self.leaves(ctx)? {
-                self.leaf(ctx, lblk)?;
+            if self.is_hashed() {
+                self.index_leaves(ctx)?;
             }
             self.parent_in_blocks(ctx)?;
         }

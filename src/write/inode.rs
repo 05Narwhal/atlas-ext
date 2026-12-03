@@ -269,6 +269,13 @@ impl WInode {
         Ok(())
     }
 
+    /// Marks the inode deleted: no links, and the time it went.
+    pub fn set_deleted(&mut self, now: Timestamp) -> Result<()> {
+        self.put16(0x1A, 0)?;
+        let secs = u32::try_from(now.unix_seconds()).unwrap_or(u32::MAX);
+        self.put32(0x14, secs.max(1))
+    }
+
     /// The change counter: increased on every store of a changed inode.
     pub fn bump_version(&mut self) -> Result<()> {
         let next = le32(&self.raw, 0x24)?.wrapping_add(1);
