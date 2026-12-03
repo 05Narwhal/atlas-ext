@@ -206,8 +206,8 @@ pub fn build(items: &[Item]) -> Vec<u8> {
 
 /// The packed images: made by `mke2fs` and filled by the Linux kernel (see
 /// `src/fixtures/README.md`).
-pub const FIXTURES: [&str; 7] = [
-    "clean", "dirty3", "dirty4", "v2", "groups", "cluster", "plain",
+pub const FIXTURES: [&str; 9] = [
+    "clean", "dirty3", "dirty4", "v2", "groups", "cluster", "plain", "ind", "inl",
 ];
 
 /// Unpacks a fixture: its length, then (offset, length, bytes) runs.

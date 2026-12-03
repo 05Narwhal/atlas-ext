@@ -25,6 +25,21 @@ fn main() -> Result<(), Error> {
     let n = |s: &String| s.parse::<u64>().unwrap_or(1);
     let inodes: Vec<u32> = inodes.iter().filter_map(|s| s.parse().ok()).collect();
     let target = Arc::new(FileTarget::open(Path::new(image))?);
+    // Seed 0 builds a deep tree in the first file, seed 1 a file past 3 GiB.
+    if n(seed) < 2 {
+        let first = inodes.first().copied().unwrap_or(0);
+        if n(seed) == 1 {
+            println!("{first} {}", probe::huge_file(target, first)?);
+        } else {
+            let data = probe::deep_file(target, first, u32::try_from(n(rounds)).unwrap_or(1))?;
+            let sum: String = Sha256::digest(&data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            println!("{first} {} {sum}", data.len());
+        }
+        return Ok(());
+    }
     let held = probe::file_ops(
         target,
         n(seed),

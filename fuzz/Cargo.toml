@@ -32,3 +32,10 @@ path = "fuzz_targets/alloc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false

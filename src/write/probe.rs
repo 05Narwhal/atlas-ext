@@ -357,3 +357,105 @@ pub fn file_ops(
     }
     Ok(models)
 }
+
+/// Rebuilds file `ino` as `extents` separate pieces: a short run of bytes at
+/// the start of every second block, so its tree grows deep. Returns what the
+/// file now holds.
+pub fn deep_file(target: Arc<dyn BlockTarget>, ino: u32, extents: u32) -> Result<Vec<u8>> {
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::file::File;
+    use super::inode::WInode;
+
+    let mut w = Writer::open(target)?;
+    let now = Timestamp::from_unix(1_800_000_000, 1);
+    let bs = w.vol.block_len();
+    let mut model = Vec::new();
+    w.run(|ctx, t| {
+        let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, ino)?)?;
+        f.truncate(ctx, t, 0, now)?;
+        for i in 0..u64::from(extents) {
+            let at = i.saturating_mul(2).saturating_mul(bs);
+            let data: Vec<u8> = (0..100u64)
+                .map(|b| u8::try_from(1 + (i + b) % 250).unwrap_or(1))
+                .collect();
+            f.write_at(ctx, t, at, &data, now)?;
+            let end = usize::try_from(at + 100).unwrap_or(0);
+            model.resize(end, 0);
+            if let Some(dst) = model.get_mut(end - 100..end) {
+                dst.copy_from_slice(&data);
+            }
+        }
+        f.finish(ctx).map(|_| ())
+    })?;
+    Ok(model)
+}
+
+/// Writes 100 bytes at 3 GiB and at the start of file `ino`, which needs
+/// `large_file` and reaches the deepest block map level. Returns the size.
+pub fn huge_file(target: Arc<dyn BlockTarget>, ino: u32) -> Result<u64> {
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::file::File;
+    use super::inode::WInode;
+
+    let mut w = Writer::open(target)?;
+    let now = Timestamp::from_unix(1_800_000_000, 2);
+    w.run(|ctx, t| {
+        let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, ino)?)?;
+        f.truncate(ctx, t, 0, now)?;
+        f.write_at(ctx, t, 0, &[b'h'; 100], now)?;
+        f.write_at(ctx, t, (3 << 30) + 5, &[b't'; 100], now)?;
+        let size = f.size();
+        f.finish(ctx)?;
+        Ok(size)
+    })
+}
+
+/// Opens arbitrary bytes for writing and, as the last bytes of the input say,
+/// writes, truncates and punches files of any inode number, and makes new
+/// ones. Nothing may panic, and a step that fails changes nothing.
+pub fn fuzz_files(data: &[u8]) {
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::file::File;
+    use super::inode::WInode;
+
+    let target = Arc::new(MemTarget::new(data.to_vec()));
+    let Ok(mut w) = Writer::open(target) else {
+        return;
+    };
+    let script = data
+        .get(data.len().saturating_sub(256)..)
+        .unwrap_or_default();
+    let inodes = w.vol.sb.inodes.max(1);
+    for (i, step) in script.as_chunks::<6>().0.iter().enumerate() {
+        let &[op, a, b, c, d, e] = step;
+        let n = 1 + u32::from_le_bytes([a, b, 0, 0]) % inodes;
+        let at = u64::from(u32::from_le_bytes([c, d, e, 0])) * 7;
+        let len = usize::from(op >> 3) * 97 + 1;
+        let now = Timestamp::from_unix(1_800_000_000, u32::try_from(i).unwrap_or(0));
+        let bytes = vec![op | 1; len];
+        let _ = w.run(|ctx, t| {
+            if op & 7 == 7 {
+                let n = ctx.alloc.alloc_inode(ctx.vol, ctx.txn, 2, false)?;
+                let mut ino = WInode::fresh(ctx.vol, n, 0o100_644, u32::from(a), now)?;
+                ino.set_links(1)?;
+                let mut f = File::create(ctx, ino)?;
+                f.write_at(ctx, t, at % 70_000, &bytes, now)?;
+                return f.finish(ctx).map(|_| ());
+            }
+            let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+            match op & 7 {
+                0..=3 => f.write_at(ctx, t, at, &bytes, now)?,
+                4 => f.truncate(ctx, t, at, now)?,
+                5 => f.punch(ctx, t, at, (len as u64).saturating_mul(3), now)?,
+                _ => {
+                    let _ = f.read(ctx, at, len)?;
+                }
+            }
+            f.finish(ctx).map(|_| ())
+        });
+    }
+    let _ = w.alloc.check_allocation(&w.vol);
+}
