@@ -17,7 +17,7 @@ println!("{}", volume.info().name);
 
 | Area | Supported |
 |---|---|
-| Layout | 1 KiB and 4 KiB blocks, `flex_bg`, `meta_bg`, `64bit`, sparse superblocks |
+| Layout | 1 KiB and 4 KiB blocks, `flex_bg`, `meta_bg`, `64bit`, sparse superblocks, `bigalloc` clusters |
 | File data | extent trees (depth 0 to 2 exercised), unwritten extents, ext2/3 indirect blocks, holes, inline data |
 | Folders | linear, htree (legacy, half-MD4 and TEA hashes, signed and unsigned), inline, casefold |
 | Metadata | nanosecond and post-2038 times, xattrs in the inode and in blocks, fast and slow symbolic links |
@@ -25,17 +25,21 @@ println!("{}", volume.info().name);
 | Journal | a volume that needs recovery is read through an in-memory JBD2 replay (checksums v2 and v3, revokes, escaped blocks); nothing is written |
 | Disk strip | file extents and the allocation map |
 
-Read by the code but not yet exercised on a real image: `bigalloc`, block sizes other than 1 and 4 KiB, `largedir`, attribute values in their own inodes, `mmp` and the orphan list.
+Read by the code but not yet exercised on a real image: block sizes other than 1 and 4 KiB, `largedir`, attribute values in their own inodes, `mmp` and the orphan list.
 
-Not supported: writing, encrypted files and folders, external journals, fast-commit replay, and volumes with incompatible features the crate does not know (they do not mount). POSIX ACLs are returned in their on-disk form.
+Writing is being built: the block and inode allocator is in the crate and tested, but there is no public write API yet.
+
+Not supported: encrypted files and folders, external journals, fast-commit replay, and volumes with incompatible features the crate does not know (they do not mount). POSIX ACLs are returned in their on-disk form.
 
 ## Safety on hostile input
 
-Every length, offset, count and block number from the volume is validated; parsers return errors and never panic. `fuzz/` holds a `cargo-fuzz` target that mounts arbitrary bytes and reads everything reachable.
+Every length, offset, count and block number from the volume is validated; parsers return errors and never panic. `fuzz/` holds `cargo-fuzz` targets that mount arbitrary bytes and read everything reachable, and that open them for writing and drive the allocator.
 
 ## How it was verified
 
-`examples/walk.rs` prints a manifest of a volume (names, kinds, sizes, content hashes, link targets, attributes, modes) and looks every name up again. It matches the Linux kernel's view on images made by `mke2fs` with the default ext4 features, 1 KiB blocks, ext2, ext3, `uninit_bg`, without `64bit`, `inline_data`, `meta_bg`, every directory hash, and an unreplayed journal; and matches the source tree on a casefold volume. Name hashes are checked against `debugfs`.
+`examples/walk.rs` prints a manifest of a volume (names, kinds, sizes, content hashes, link targets, attributes, modes) and looks every name up again. It matches the Linux kernel's view on images made by `mke2fs` with the default ext4 features, 1 KiB blocks, ext2, ext3, `uninit_bg`, without `64bit`, `inline_data`, `meta_bg`, `bigalloc`, every directory hash, and an unreplayed journal; and matches the source tree on a casefold volume. Name hashes are checked against `debugfs`.
+
+The allocator is checked with `examples/alloc_probe.rs` (feature `test-util`) on images made by `mke2fs`: default ext4 with 1 KiB and 4 KiB blocks, `meta_bg`, without `flex_bg`, without `64bit`, `uninit_bg`, `sparse_super2`, ext2, ext3, `bigalloc` with 4 KiB and 64 KiB clusters, and inode tables that were never zeroed. After writing every bitmap that was not there yet, and after thousands of allocations and frees, `e2fsck -fn` finds nothing and `dumpe2fs` shows the same free ranges; blocks taken and kept are exactly the ones missing from them.
 
 ## Licence
 

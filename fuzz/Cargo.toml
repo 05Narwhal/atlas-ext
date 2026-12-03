@@ -25,3 +25,10 @@ path = "fuzz_targets/mount.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "alloc"
+path = "fuzz_targets/alloc.rs"
+test = false
+doc = false
+bench = false

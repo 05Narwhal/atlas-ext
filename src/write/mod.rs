@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The write side, being built in stages: the staged-block transaction and the
+//! allocator are here; inodes, folders, the journal and the operations come
+//! on top of them. Nothing here is reachable from the public API yet.
+
+// Until the operations use it, only the tests do.
+#![cfg_attr(not(test), allow(dead_code))]
+
+pub(crate) mod alloc;
+mod desc;
+mod layout;
+pub(crate) mod txn;
+mod verify;
+
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod probe;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use atlas_fs_core::error::{Error, Result};
+use atlas_fs_core::io::block::BlockTarget;
+
+use crate::Volume;
+use crate::sb::{Superblock, compat, incompat, ro_compat};
+
+/// `s_state`: cleanly unmounted.
+const STATE_CLEAN: u16 = 1;
+/// `s_state`: the kernel found errors.
+const STATE_ERRORS: u16 = 2;
+
+/// Why a volume must not be written, if it must not.
+///
+/// Uncommon features that are to be written (clusters, quotas, multi-mount
+/// protection) are listed here until the code that keeps each one right is in.
+pub(crate) fn refusal(sb: &Superblock) -> Option<&'static str> {
+    if sb.ro_compat & !ro_compat::KNOWN != 0 {
+        Some("features this program does not know how to keep right")
+    } else if sb.has_ro(ro_compat::READONLY) {
+        Some("the volume is marked read-only")
+    } else if sb.has_ro(ro_compat::QUOTA | ro_compat::PROJECT) {
+        Some("writing a volume with internal quotas is not built yet")
+    } else if sb.has_incompat(incompat::MMP) {
+        Some("writing a volume with multi-mount protection is not built yet")
+    } else if sb.has_incompat(incompat::RECOVER) {
+        Some("its journal holds changes that are not yet applied")
+    } else if sb.has_ro(ro_compat::ORPHAN_PRESENT) || sb.last_orphan != 0 {
+        Some("it has unfinished deletions")
+    } else if sb.state & STATE_ERRORS != 0 {
+        Some("it is marked as having errors: check it first")
+    } else if !sb.has_compat(compat::HAS_JOURNAL) && sb.state & STATE_CLEAN == 0 {
+        Some("it was not cleanly unmounted: check it first")
+    } else if sb.has_compat(compat::HAS_JOURNAL) && sb.journal_inode == 0 {
+        Some("its journal is on another device")
+    } else {
+        None
+    }
+}
+
+/// The volume in `target`, opened for the write side.
+pub(crate) fn open(target: Arc<dyn BlockTarget>) -> Result<(Volume, alloc::Allocator)> {
+    let sb = crate::superblock(&*target)?;
+    if let Some(reason) = refusal(&sb) {
+        return Err(Error::Unsupported(reason.into()));
+    }
+    let need = sb.blocks.saturating_mul(u64::from(sb.block_size));
+    if need > target.len() {
+        return Err(crate::bytes::invalid("s_blocks_count", sb.blocks));
+    }
+    let vol = Volume::new(target, sb);
+    let alloc = alloc::Allocator::open(&vol)?;
+    Ok((vol, alloc))
+}

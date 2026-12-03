@@ -112,6 +112,17 @@ pub(crate) struct Superblock {
     pub unsigned_hash: bool,
     /// The seed every metadata checksum starts from.
     pub csum_seed: u32,
+    pub free_inodes: u32,
+    /// Blocks kept back from ordinary files.
+    pub reserved_blocks: u64,
+    /// The first inode number ordinary files may use.
+    pub first_inode: u32,
+    /// Blocks reserved after each descriptor table so it can grow.
+    pub reserved_gdt: u16,
+    /// `s_state`: bit 0 cleanly unmounted, bit 1 errors found.
+    pub state: u16,
+    /// Groups per flex group, as a power of two.
+    pub log_groups_per_flex: u8,
 }
 
 impl Superblock {
@@ -257,7 +268,21 @@ impl Superblock {
         for (i, word) in hash_seed.iter_mut().enumerate() {
             *word = le32(raw, 0xECusize.saturating_add(i.saturating_mul(4)))?;
         }
+        let first_inode = if revision == 0 { 11 } else { le32(raw, 0x54)? };
+        if first_inode < 11 || first_inode > inodes {
+            return Err(invalid("s_first_ino", u64::from(first_inode)));
+        }
         Ok(Self {
+            free_inodes: le32(raw, 0x10)?,
+            reserved_blocks: wide(le32(raw, 0x8)?, hi(0x154)?),
+            first_inode,
+            reserved_gdt: le16(raw, 0xCE)?,
+            state: le16(raw, 0x3A)?,
+            log_groups_per_flex: if incompat & incompat::FLEX_BG != 0 {
+                u8_at(raw, 0x174)?
+            } else {
+                0
+            },
             block_size,
             blocks,
             first_data_block,
@@ -313,6 +338,18 @@ impl Superblock {
         })
     }
 
+    /// The block holding the superblock (it starts at byte 1024).
+    pub fn superblock_block(&self) -> u64 {
+        u64::from(self.block_size == 1024)
+    }
+
+    /// Blocks of the first group before the superblock's: one when 1 KiB
+    /// blocks are counted from block 0, which only `bigalloc` does.
+    pub fn boot_blocks(&self) -> u64 {
+        self.superblock_block()
+            .saturating_sub(self.first_data_block)
+    }
+
     /// The block holding the descriptor of `group`, and its offset in it.
     pub fn descriptor_at(&self, group: u64) -> Result<(u64, usize)> {
         if group >= self.groups {
@@ -330,10 +367,12 @@ impl Superblock {
                 let first = index
                     .checked_mul(per)
                     .ok_or_else(|| overflow("group number"))?;
+                let after = u64::from(self.has_super(first));
                 self.group_first_block(first)?
-                    .saturating_add(u64::from(self.has_super(first)))
+                    .saturating_add(after)
+                    .saturating_add(if first == 0 { self.boot_blocks() } else { 0 })
             } else {
-                self.first_data_block
+                self.superblock_block()
                     .saturating_add(1)
                     .saturating_add(index)
             };
@@ -359,26 +398,35 @@ pub(crate) struct Group {
 pub(crate) const BLOCK_UNINIT: u16 = 0x2;
 
 impl Group {
+    /// The checksum a descriptor holding `raw` should carry; `None` when the
+    /// volume keeps none.
+    pub fn checksum(sb: &Superblock, number: u32, raw: &[u8]) -> Result<Option<u16>> {
+        let raw = slice(raw, 0, usize::try_from(sb.desc_size).unwrap_or(32))?;
+        let rest = raw.get(0x20..).unwrap_or_default();
+        Ok(if sb.metadata_csum() {
+            let c = crc32c(sb.csum_seed, &number.to_le_bytes());
+            let c = crc32c(c, slice(raw, 0, 0x1E)?);
+            let c = crc32c(c, &[0, 0]);
+            let [lo, hi, _, _] = crc32c(c, rest).to_le_bytes();
+            Some(u16::from_le_bytes([lo, hi]))
+        } else if sb.has_ro(ro_compat::GDT_CSUM) {
+            let c = crc16(!0, &sb.uuid);
+            let c = crc16(c, &number.to_le_bytes());
+            let c = crc16(c, slice(raw, 0, 0x1E)?);
+            Some(crc16(c, rest))
+        } else {
+            None
+        })
+    }
+
     /// Parses `raw` (`desc_size` bytes) and checks its checksum and addresses.
     pub fn parse(sb: &Superblock, number: u64, raw: &[u8]) -> Result<Self> {
         let raw = slice(raw, 0, usize::try_from(sb.desc_size).unwrap_or(32))?;
         let number32 = u32::try_from(number).map_err(|_| overflow("group number"))?;
-        let stored = le16(raw, 0x1E)?;
-        let rest = raw.get(0x20..).unwrap_or_default();
-        if sb.metadata_csum() {
-            let c = crc32c(sb.csum_seed, &number32.to_le_bytes());
-            let c = crc32c(c, slice(raw, 0, 0x1E)?);
-            let c = crc32c(c, &[0, 0]);
-            if crc32c(c, rest) & 0xFFFF != u32::from(stored) {
-                return Err(bad_sum("ext group descriptor", number));
-            }
-        } else if sb.has_ro(ro_compat::GDT_CSUM) {
-            let c = crc16(!0, &sb.uuid);
-            let c = crc16(c, &number32.to_le_bytes());
-            let c = crc16(c, slice(raw, 0, 0x1E)?);
-            if crc16(c, rest) != stored {
-                return Err(bad_sum("ext group descriptor", number));
-            }
+        if let Some(sum) = Self::checksum(sb, number32, raw)?
+            && sum != le16(raw, 0x1E)?
+        {
+            return Err(bad_sum("ext group descriptor", number));
         }
         let big = sb.desc_size >= 64;
         let hi = |at| if big { le32(raw, at) } else { Ok(0) };

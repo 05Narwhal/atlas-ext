@@ -86,6 +86,11 @@ mod inode;
 mod journal;
 mod map;
 mod sb;
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-util"))]
+pub mod write;
+#[cfg(not(any(test, feature = "test-util")))]
+mod write;
 mod xattr;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -159,6 +164,21 @@ impl Volume {
         }
         cache.insert(number, Arc::clone(&data));
         Ok(data)
+    }
+
+    /// Puts the new contents of a block that was just written into the cache.
+    fn keep(&self, number: u64, data: Arc<[u8]>) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CACHE_BLOCKS {
+            cache.clear();
+        }
+        cache.insert(number, data);
+    }
+
+    /// Forgets a cached block whose contents are no longer known.
+    fn drop_cached(&self, number: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.remove(&number);
     }
 
     pub fn group(&self, number: u64) -> Result<Group> {

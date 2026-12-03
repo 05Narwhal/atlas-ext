@@ -39,3 +39,7 @@ todo = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 undocumented_unsafe_blocks = "deny"
+
+[[example]]
+name = "alloc_probe"
+required-features = ["test-util"]

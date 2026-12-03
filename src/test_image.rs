@@ -206,7 +206,9 @@ pub fn build(items: &[Item]) -> Vec<u8> {
 
 /// The packed images: made by `mke2fs` and filled by the Linux kernel (see
 /// `src/fixtures/README.md`).
-pub const FIXTURES: [&str; 4] = ["clean", "dirty3", "dirty4", "v2"];
+pub const FIXTURES: [&str; 7] = [
+    "clean", "dirty3", "dirty4", "v2", "groups", "cluster", "plain",
+];
 
 /// Unpacks a fixture: its length, then (offset, length, bytes) runs.
 pub fn fixture(name: &str) -> Vec<u8> {
@@ -215,6 +217,9 @@ pub fn fixture(name: &str) -> Vec<u8> {
         "dirty3" => include_bytes!("fixtures/dirty3.zst"),
         "dirty4" => include_bytes!("fixtures/dirty4.zst"),
         "v2" => include_bytes!("fixtures/v2.zst"),
+        "groups" => include_bytes!("fixtures/groups.zst"),
+        "cluster" => include_bytes!("fixtures/cluster.zst"),
+        "plain" => include_bytes!("fixtures/plain.zst"),
         other => panic!("no fixture {other}"),
     };
     let raw = zstd::decode_all(packed).expect("unpack fixture");
