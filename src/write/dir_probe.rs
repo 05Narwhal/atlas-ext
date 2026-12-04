@@ -124,7 +124,12 @@ pub(super) fn add_file(ctx: &mut Ctx<'_>, dir: &mut Folder, name: &[u8]) -> Resu
 }
 
 /// Gives back the blocks and the inode of something no folder names any more.
-pub(super) fn discard(ctx: &mut Ctx<'_>, target: &dyn BlockTarget, number: u32, folder: bool) -> Result<()> {
+pub(super) fn discard(
+    ctx: &mut Ctx<'_>,
+    target: &dyn BlockTarget,
+    number: u32,
+    folder: bool,
+) -> Result<()> {
     let ino = WInode::load(ctx.vol, ctx.txn, number)?;
     let mut file = if folder {
         File::open_folder(ctx, ino)?

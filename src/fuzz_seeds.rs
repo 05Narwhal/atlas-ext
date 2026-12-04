@@ -83,6 +83,8 @@ fn tree() -> Vec<Item> {
 pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
     let mut out = vec![("ext-small", build(&tree())), ("ext-empty", build(&[]))];
     out.extend(FIXTURES.map(|name| (name, fixture(name))));
+    // Clean journaled volumes, for the journal writer (the larger ones do not fit a run).
+    out.extend(["j3", "j1"].map(|name| (name, fixture(name))));
     out
 }
 

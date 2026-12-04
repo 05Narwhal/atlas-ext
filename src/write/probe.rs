@@ -459,3 +459,42 @@ pub fn fuzz_files(data: &[u8]) {
     }
     let _ = w.alloc.check_allocation(&w.vol);
 }
+
+/// Opens arbitrary bytes as a volume for writing through a [`Session`]
+/// (recovery of whatever journal the bytes hold included), then makes a few
+/// files and folders as the last bytes of the input say. Nothing may panic,
+/// and a session that fails leaves nothing it was not allowed to write.
+pub fn fuzz_session(data: &[u8]) {
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::file::File;
+    use super::inode::WInode;
+    use super::session::Session;
+
+    let target = Arc::new(MemTarget::new(data.to_vec()));
+    let Ok(mut s) = Session::open(target) else {
+        return;
+    };
+    let script = data
+        .get(data.len().saturating_sub(48)..)
+        .unwrap_or_default();
+    for (i, step) in script.as_chunks::<4>().0.iter().enumerate() {
+        let &[op, a, b, c] = step;
+        let now = Timestamp::from_unix(1_800_000_000, u32::try_from(i).unwrap_or(0));
+        let len = usize::from(b) * 61 + 1;
+        let bytes = vec![op | 1; len];
+        let result = s.run(|ctx, t| {
+            let n = ctx.alloc.alloc_inode(ctx.vol, ctx.txn, 2, false)?;
+            let mut ino = WInode::fresh(ctx.vol, n, 0o100_644, u32::from(a), now)?;
+            ino.set_links(1)?;
+            let mut f = File::create(ctx, ino)?;
+            f.write_at(ctx, t, u64::from(c) * 13, &bytes, now)?;
+            f.finish(ctx).map(|_| ())
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+    let _ = s.alloc.check_allocation(&s.vol);
+    let _ = s.close();
+}

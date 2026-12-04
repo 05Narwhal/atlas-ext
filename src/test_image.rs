@@ -230,6 +230,8 @@ pub fn fixture(name: &str) -> Vec<u8> {
         "j4k" => include_bytes!("fixtures/j4k.zst"),
         "p2" => include_bytes!("fixtures/p2.zst"),
         "p4" => include_bytes!("fixtures/p4.zst"),
+        "j8" => include_bytes!("fixtures/j8.zst"),
+        "p8" => include_bytes!("fixtures/p8.zst"),
         other => panic!("no fixture {other}"),
     };
     let raw = zstd::decode_all(packed).expect("unpack fixture");

@@ -9,7 +9,6 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod alloc;
-mod journal;
 mod blockmap;
 mod desc;
 mod dir;
@@ -20,6 +19,7 @@ mod extent;
 mod file;
 mod ibody;
 mod inode;
+mod journal;
 mod layout;
 pub(crate) mod session;
 pub(crate) mod txn;
@@ -29,13 +29,13 @@ mod verify;
 mod dir_tests;
 #[cfg(test)]
 mod file_tests;
+#[cfg(test)]
+mod journal_tests;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod probe;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod journal_tests;
 
 use std::sync::Arc;
 

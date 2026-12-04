@@ -165,10 +165,14 @@ impl Session {
     /// Whether `txn` has grown near what one transaction may hold, counting
     /// the bitmaps and counts committing it will add: a batch of operations
     /// commits here.
+    #[allow(dead_code)] // E5 batches operations by it
     pub fn nearly_full(&self, txn: &Txn) -> bool {
         self.journal.as_ref().is_some_and(|j| {
-            j.cost(txn.len().saturating_add(64), txn.revoked_unwritten().count())
-                .saturating_mul(4)
+            j.cost(
+                txn.len().saturating_add(64),
+                txn.revoked_unwritten().count(),
+            )
+            .saturating_mul(4)
                 > j.capacity().saturating_mul(3)
         })
     }
@@ -279,7 +283,7 @@ impl Session {
                 Ok(()) => at = at.saturating_add(n),
                 Err(e) if is_too_big(&e) && n > block => {
                     chunk = (n / 2).max(block);
-                    chunk -= chunk % block;
+                    chunk = chunk.saturating_sub(chunk.checked_rem(block).unwrap_or(0));
                 }
                 Err(e) => return Err(e),
             }

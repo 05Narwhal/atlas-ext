@@ -25,7 +25,7 @@ use crate::test_image::{fixture, pattern};
 type Tree = BTreeMap<String, String>;
 
 /// Clean volumes with a journal of each kind.
-const JOURNALED: [&str; 4] = ["j3", "j1", "j4k", "v2"];
+const JOURNALED: [&str; 5] = ["j3", "j1", "j4k", "v2", "j8"];
 /// Volumes copied while mounted: a journal to apply, and unfinished deletions.
 const PENDING: [&str; 3] = ["dirty4", "dirty3", "v2"];
 const MODES: [CutMode; 3] = [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector];
@@ -67,13 +67,31 @@ fn walk(
     path: &str,
     rows: &mut Tree,
 ) -> std::result::Result<(), String> {
-    let mut stream = fs.read_dir(dir).map_err(|e| format!("{path}: {e}"))?;
+    walk_with(fs, dir, path, rows, false)
+}
+
+/// As `walk`; with `lossy` a folder or file that cannot be read is left out
+/// of the rows instead of failing the walk.
+fn walk_with(
+    fs: &dyn FileSystem,
+    dir: NodeId,
+    path: &str,
+    rows: &mut Tree,
+    lossy: bool,
+) -> std::result::Result<(), String> {
+    let mut stream = match fs.read_dir(dir) {
+        Ok(s) => s,
+        Err(_) if lossy => return Ok(()),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
     let mut batch = DirBatch::new();
     loop {
         batch.clear();
-        let progress = stream
-            .next_batch(&mut batch, 500)
-            .map_err(|e| format!("{path}: {e}"))?;
+        let progress = match stream.next_batch(&mut batch, 500) {
+            Ok(p) => p,
+            Err(_) if lossy => return Ok(()),
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
         let found: Vec<(NodeId, String, NodeKind)> = batch
             .iter()
             .map(|e| (e.node, e.name.to_owned(), e.kind))
@@ -85,17 +103,25 @@ fn walk(
             }
             if kind == NodeKind::Directory {
                 rows.insert(rel.clone(), "d".into());
-                walk(fs, node, &rel, rows)?;
+                walk_with(fs, node, &rel, rows, lossy)?;
             } else if kind == NodeKind::Symlink {
                 rows.insert(rel, "l".into());
             } else {
-                let source = fs
+                let read = fs
                     .open(node, Stream::Data)
-                    .map_err(|e| format!("{rel}: {e}"))?;
-                let mut data = vec![0u8; usize::try_from(source.len()).unwrap_or(0)];
-                source
-                    .read_at(0, &mut data)
-                    .map_err(|e| format!("{rel}: {e}"))?;
+                    .map_err(|e| format!("{rel}: {e}"))
+                    .and_then(|source| {
+                        let mut data = vec![0u8; usize::try_from(source.len()).unwrap_or(0)];
+                        source
+                            .read_at(0, &mut data)
+                            .map_err(|e| format!("{rel}: {e}"))?;
+                        Ok(data)
+                    });
+                let data = match read {
+                    Ok(d) => d,
+                    Err(_) if lossy => continue,
+                    Err(e) => return Err(e),
+                };
                 rows.insert(rel, format!("f {} {:016x}", data.len(), fnv(&data)));
             }
         }
@@ -127,7 +153,10 @@ fn journal_of(image: &[u8]) -> Journal {
 /// Where in the count of an operation's writes the superblock is written
 /// outside the journal: a sector tear there leaves a checksum that does not
 /// match (1 KiB over two sectors; the kernel has the same exposure).
-fn superblock_writes(image: &[u8], op: &mut dyn FnMut(Arc<dyn BlockTarget>) -> Result<()>) -> Vec<u64> {
+fn superblock_writes(
+    image: &[u8],
+    op: &mut dyn FnMut(Arc<dyn BlockTarget>) -> Result<()>,
+) -> Vec<u64> {
     let recorder = Arc::new(Recorder {
         inner: mem(image.to_vec()),
         events: Mutex::new(Vec::new()),
@@ -277,7 +306,9 @@ fn rename(from: &'static str, to: &'static str) -> Step {
                 inode: n,
                 file_type: 1,
             };
-            with(ctx, ROOT, |d, ctx| d.insert(ctx, to.as_bytes(), entry, now()))?;
+            with(ctx, ROOT, |d, ctx| {
+                d.insert(ctx, to.as_bytes(), entry, now())
+            })?;
             with(ctx, ROOT, |d, ctx| d.remove(ctx, from.as_bytes(), now())).map(|_| ())
         })
     })
@@ -316,6 +347,9 @@ fn many_files(count: usize) -> Step {
     })
 }
 
+/// What a file may hold after a cut: the file's bytes and its new size give its possible content.
+type Partial = fn(&[u8], usize) -> Vec<u8>;
+
 struct Op {
     name: &'static str,
     setup: Vec<Step>,
@@ -323,7 +357,7 @@ struct Op {
     /// Rows a file may show after a cut that the steps never commit: data is
     /// written over old data in place before the metadata commits (as the
     /// kernel does in ordered mode), so the old size can hold new bytes.
-    partial: Vec<(&'static str, fn(&[u8], usize) -> Vec<u8>)>,
+    partial: Vec<(&'static str, Partial)>,
 }
 
 fn operations() -> Vec<Op> {
@@ -335,7 +369,11 @@ fn operations() -> Vec<Op> {
     };
     let mut all = vec![
         op("create 0 B", vec![], vec![create_file(ROOT, "f")]),
-        op("create 1 B", vec![], vec![create_file(ROOT, "f"), fill_file("f", 1, 2)]),
+        op(
+            "create 1 B",
+            vec![],
+            vec![create_file(ROOT, "f"), fill_file("f", 1, 2)],
+        ),
         op(
             "create one block",
             vec![],
@@ -382,7 +420,11 @@ fn operations() -> Vec<Op> {
             vec![make_folder(ROOT, "d"), make_file(ROOT, "f", 900, 11)],
             vec![move_into("f", "d")],
         ),
-        op("a folder that grows an index", vec![], vec![many_files(180)]),
+        op(
+            "a folder that grows an index",
+            vec![],
+            vec![many_files(180)],
+        ),
     ];
     for o in &mut all {
         if o.name == "overwrite and grow" {
@@ -429,7 +471,12 @@ fn allowed(image: &[u8], op: &Op) -> Vec<Tree> {
         run_steps(&target, std::slice::from_ref(step));
         out.push(tree(&target.snapshot()).expect("after step"));
     }
-    let bs = usize::try_from(crate::superblock(&MemSource::new(image.to_vec())).expect("sb").block_size).unwrap();
+    let bs = usize::try_from(
+        crate::superblock(&MemSource::new(image.to_vec()))
+            .expect("sb")
+            .block_size,
+    )
+    .unwrap();
     for (name, torn) in &op.partial {
         let old = file_bytes(image, name);
         let new = torn(&old, bs);
@@ -439,7 +486,10 @@ fn allowed(image: &[u8], op: &Op) -> Vec<Tree> {
             let mut mixed = new[..k].to_vec();
             mixed.extend_from_slice(&old[k..]);
             let mut state = out[0].clone();
-            state.insert(format!("/{name}"), format!("f {} {:016x}", mixed.len(), fnv(&mixed)));
+            state.insert(
+                format!("/{name}"),
+                format!("f {} {:016x}", mixed.len(), fnv(&mixed)),
+            );
             if !out.contains(&state) {
                 out.push(state);
             }
@@ -498,6 +548,9 @@ fn recovery_applies_what_the_readers_replay_shows() {
         recover_only(&target).expect("recover");
         let after = target.snapshot();
         assert_ne!(after, raw, "{name}: recovery wrote nothing");
+        // For the kernel to replay the same log and compare (kern-recover.sh).
+        keep(&format!("pending-{name}"), 0, &raw);
+        keep(&format!("recovered-{name}"), 0, &after);
         assert_eq!(tree(&after).expect("after"), shown, "{name}");
         let sb = crate::superblock(&MemSource::new(after.clone())).expect("sb");
         assert!(!sb.has_incompat(crate::sb::incompat::RECOVER), "{name}");
@@ -574,8 +627,8 @@ fn every_operation_survives_a_cut_anywhere() {
                     &mut |after, cut| {
                         keep(&format!("{name}-{}-{mode:?}", op.name), after, cut);
                         match judge(&ok, cut) {
-                        Err(e) if excused(mode, after, &positions, &e) => Ok(()),
-                        other => other,
+                            Err(e) if excused(mode, after, &positions, &e) => Ok(()),
+                            other => other,
                         }
                     },
                 )
@@ -791,8 +844,7 @@ fn a_block_that_starts_like_the_journal_is_escaped_and_comes_back() {
         let block = put(&mut s, data.clone()).unwrap();
         s.close().unwrap();
         let read = |image: &[u8], b: u64| {
-            image[usize::try_from(b * bs).unwrap()..usize::try_from((b + 1) * bs).unwrap()]
-                .to_vec()
+            image[usize::try_from(b * bs).unwrap()..usize::try_from((b + 1) * bs).unwrap()].to_vec()
         };
         assert_eq!(read(&probe.snapshot(), block), data, "{name}: written home");
         // A cut anywhere: replay (ours, in memory, and the session's
@@ -901,7 +953,7 @@ fn a_session_that_failed_leaves_the_flag_for_the_next_open() {
 
 // ---- volumes with no journal ----
 
-const PLAIN: [&str; 2] = ["p2", "p4"];
+const PLAIN: [&str; 3] = ["p2", "p4", "p8"];
 
 fn state_of(image: &[u8]) -> u16 {
     maybe_state(image).expect("sb")
@@ -940,6 +992,9 @@ fn a_cut_without_a_journal_leaves_a_volume_that_reads_and_is_refused_until_it_is
     for name in PLAIN {
         for op in operations() {
             let image = prepared(&fixture(name), &op);
+            // What the volume held before any operation: no operation of the
+            // list touches these files.
+            let before = tree(&fixture(name)).expect("fixture tree");
             for mode in MODES {
                 let report = run_crash_cuts(
                     mode,
@@ -957,6 +1012,18 @@ fn a_cut_without_a_journal_leaves_a_volume_that_reads_and_is_refused_until_it_is
                         // never panics: a half-made file is a smaller tree
                         // or an error, not a crash).
                         let _ = tree(cut);
+                        // Nothing that was there before is lost or changed
+                        // (a half-made folder may not read; the rest does):
+                        // metadata blocks are written whole (a tear of one
+                        // is a hardware fault no ordering covers).
+                        if mode != CutMode::TearSector {
+                            let rows = tree_lossy(cut);
+                            for (path, row) in &before {
+                                if rows.get(path) != Some(row) {
+                                    return Err(format!("{path} was lost or changed"));
+                                }
+                            }
+                        }
                         let target = mem(cut.to_vec());
                         // A torn superblock is refused whatever it says.
                         let Some(state) = maybe_state(cut) else {
@@ -975,7 +1042,11 @@ fn a_cut_without_a_journal_leaves_a_volume_that_reads_and_is_refused_until_it_is
                     },
                 )
                 .expect("uncut run");
-                assert!(report.is_clean(), "{name} / {} / {mode:?}: {report}", op.name);
+                assert!(
+                    report.is_clean(),
+                    "{name} / {} / {mode:?}: {report}",
+                    op.name
+                );
             }
         }
     }
@@ -994,9 +1065,205 @@ fn keep(tag: &str, after: u64, image: &[u8]) {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let path = std::path::Path::new(&dir).join(format!("{slug}-{after}-{:016x}.img.zst", fnv(image)));
+    let path =
+        std::path::Path::new(&dir).join(format!("{slug}-{after}-{:016x}.img.zst", fnv(image)));
     if !path.exists() {
         let packed = zstd::encode_all(image, 3).expect("pack");
         std::fs::write(path, packed).expect("keep");
     }
+}
+
+// ---- hostile journals ----
+
+fn put_be32(image: &mut [u8], at: usize, value: u32) {
+    image[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn block_len_of(image: &[u8]) -> usize {
+    usize::try_from(
+        crate::superblock(&MemSource::new(image.to_vec()))
+            .expect("sb")
+            .block_size,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_damaged_journal_superblock_is_refused_and_nothing_is_written() {
+    let base = cleaned("j1");
+    let bs = block_len_of(&base);
+    let jsb = usize::try_from(journal_of(&base).disk_block(0)).unwrap() * bs;
+    assert_eq!(
+        &base[jsb + 4..jsb + 8],
+        &4u32.to_be_bytes(),
+        "a v2 journal superblock"
+    );
+    let cases: [(usize, u32, &str); 14] = [
+        (0x00, 0, "no magic"),
+        (0x04, 1, "a descriptor block where the superblock is"),
+        (0x04, 0x99, "an unknown block type"),
+        (0x0C, 4096, "another block size"),
+        (0x10, u32::MAX, "a length past the journal file"),
+        (0x10, 0, "no length"),
+        (0x14, 0, "the log starting at block 0"),
+        (0x14, 0x10_0000, "the log starting past its end"),
+        (0x20, 5, "an error recorded"),
+        (0x24, 1, "the old commit checksum"),
+        (0x28, 0x20, "fast commits"),
+        (0x28, 0x100, "a feature nobody knows"),
+        (0x40, 2, "a journal of several volumes"),
+        (
+            0x1C,
+            5,
+            "a log that holds changes without the volume's flag",
+        ),
+    ];
+    for (at, value, what) in cases {
+        let mut image = base.clone();
+        put_be32(&mut image, jsb + at, value);
+        let target = mem(image.clone());
+        assert!(
+            Session::open(dynamic(&target)).is_err(),
+            "{what}: the volume was opened"
+        );
+        assert_eq!(target.snapshot(), image, "{what}: something was written");
+    }
+}
+
+#[test]
+fn a_journal_that_is_not_a_plain_file_is_refused() {
+    // The journal inode names a block map with a hole, and an empty file.
+    let base = cleaned("j1");
+    let sb = crate::superblock(&MemSource::new(base.clone())).expect("sb");
+    let bs = block_len_of(&base);
+    let src: Arc<dyn BlockSource> = Arc::new(MemSource::new(base.clone()));
+    let vol = Volume::new(src, sb.clone());
+    let table = vol.group(0).expect("group 0").inode_table;
+    let at = usize::try_from(table).unwrap() * bs
+        + usize::try_from(sb.journal_inode - 1).unwrap() * usize::try_from(sb.inode_size).unwrap();
+    assert!(at + 128 <= base.len(), "the inode's place on the volume");
+    // i_size_lo (offset 4) zero: an empty journal; the first block pointer
+    // (offset 40) zero in an ext3 block map: a hole at the start.
+    for (field, what) in [(4usize, "no size"), (40usize, "a hole at the start")] {
+        let mut image = base.clone();
+        image[at + field..at + field + 4].copy_from_slice(&0u32.to_le_bytes());
+        let target = mem(image.clone());
+        // The inode checksum is not kept right: the volume may refuse it
+        // sooner, which is as good.
+        assert!(
+            Session::open(dynamic(&target)).is_err(),
+            "{what}: the volume was opened"
+        );
+        assert_eq!(target.snapshot(), image, "{what}: something was written");
+    }
+}
+
+#[test]
+fn a_log_that_names_blocks_it_must_not_is_refused_before_anything_is_written() {
+    for name in ["dirty3"] {
+        let raw = fixture(name);
+        let bs = block_len_of(&raw);
+        let journal = journal_of(&raw);
+        let descriptor =
+            usize::try_from(journal.disk_block(journal.first_log_block())).unwrap() * bs;
+        assert_eq!(
+            &raw[descriptor..descriptor + 4],
+            &MAGIC,
+            "{name}: a descriptor"
+        );
+        assert_eq!(&raw[descriptor + 4..descriptor + 8], &1u32.to_be_bytes());
+        let own = u32::try_from(journal.disk_block(0)).unwrap();
+        let blocks = u32::try_from(
+            crate::superblock(&MemSource::new(raw.clone()))
+                .unwrap()
+                .blocks,
+        )
+        .unwrap();
+        for (home, what) in [
+            (u32::MAX, "a block far past the volume"),
+            (blocks, "the first block past the volume"),
+            (own, "the journal's own superblock"),
+            (own + 1, "the journal's own log"),
+        ] {
+            let mut image = raw.clone();
+            put_be32(&mut image, descriptor + 12, home);
+            let target = mem(image.clone());
+            assert!(recover_only(&target).is_err(), "{name}: {what}");
+            assert_eq!(
+                target.snapshot(),
+                image,
+                "{name}: {what}: something was written"
+            );
+            assert!(
+                Session::open(dynamic(&target)).is_err(),
+                "{name}: {what}: opened"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_journal_is_never_taken_for_a_volume_it_does_not_belong_to() {
+    // The superblock says "recover" and the volume has no journal.
+    let base = cleaned("p4");
+    let mut image = base.clone();
+    let at = 1024 + 0x60;
+    let now = u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) | 0x4;
+    image[at..at + 4].copy_from_slice(&now.to_le_bytes());
+    let target = mem(image.clone());
+    assert!(recover_only(&target).is_err());
+    assert_eq!(target.snapshot(), image);
+}
+
+#[test]
+fn a_folder_that_splits_its_blocks_fits_a_small_journal_one_file_at_a_time() {
+    for name in ["j3", "j1"] {
+        let base = cleaned(name);
+        let target = mem(base);
+        let mut s = open(&target);
+        // Room for 24 blocks of the log in one transaction: the folder's
+        // conversion to a hashed one and every leaf split must fit.
+        s.limit_journal_for_test(24);
+        let folder = {
+            let mut made = 0;
+            s.run(|ctx, _| {
+                made = with(ctx, ROOT, |d, ctx| {
+                    d.make_folder(ctx, b"grown", &new_folder(9), now())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            made
+        };
+        let mut refused = 0;
+        for i in 0..260 {
+            let file = format!("a-fairly-long-file-name-{i:05}");
+            let one = s.run(|ctx, _| {
+                with(ctx, folder, |d, ctx| add_file(ctx, d, file.as_bytes())).map(|_| ())
+            });
+            match one {
+                Ok(()) => {}
+                Err(e) if is_too_big(&e) => refused += 1,
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+        assert_eq!(
+            refused, 0,
+            "{name}: a split did not fit 24 blocks of the log"
+        );
+        s.close().unwrap();
+        assert!(problems(&target).is_empty(), "{name}");
+        let rows = tree(&target.snapshot()).unwrap();
+        let listed = rows.keys().filter(|k| k.starts_with("/grown/")).count();
+        assert_eq!(listed, 260, "{name}");
+    }
+}
+
+/// What can be read of `image`, a half-made file or folder left out.
+fn tree_lossy(image: &[u8]) -> Tree {
+    let mut rows = Tree::new();
+    if let Ok(fs) = crate::mount(Arc::new(MemSource::new(image.to_vec()))) {
+        let _ = walk_with(&fs, fs.root(), "", &mut rows, true);
+    }
+    rows
 }

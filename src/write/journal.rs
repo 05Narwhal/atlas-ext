@@ -38,7 +38,7 @@ use crate::bytes::{bad_sum, be32, invalid, limit, other, slice, to_usize, u8_at}
 use crate::crc::crc32c;
 use crate::inode::flags;
 use crate::map::map;
-use crate::sb::{Superblock, incompat};
+use crate::sb::Superblock;
 
 const MAGIC: u32 = 0xC03B_3998;
 const DESCRIPTOR: u32 = 1;
@@ -161,18 +161,13 @@ impl Journal {
             let run = map(vol, &inode, at)?;
             let disk = run.disk.ok_or_else(|| other("hole in the journal"))?;
             let len = run.len.min(blocks.saturating_sub(at)).max(1);
-            segs.push(Seg {
-                log: at,
-                disk,
-                len,
-            });
+            segs.push(Seg { log: at, disk, len });
             at = at.saturating_add(len);
         }
         let start = segs.first().ok_or_else(|| other("empty journal"))?.disk;
         let block = to_usize(size)?;
         let mut jsb = vec![0u8; block];
-        vol.source
-            .read_at(start.saturating_mul(size), &mut jsb)?;
+        vol.source.read_at(start.saturating_mul(size), &mut jsb)?;
         let kind = be32(&jsb, 4)?;
         if be32(&jsb, 0)? != MAGIC || !(kind == SUPER_V1 || kind == SUPER_V2) {
             return Err(invalid("journal superblock", u64::from(kind)));
@@ -423,13 +418,21 @@ impl Journal {
         for chunk in revoked.chunks(per) {
             let mut b = vec![0u8; bs];
             header(&mut b, REVOKE, sequence)?;
-            put32(&mut b, 12, u32::try_from(16 + chunk.len() * width).unwrap_or(0))?;
+            put32(
+                &mut b,
+                12,
+                u32::try_from(chunk.len().saturating_mul(width).saturating_add(16)).unwrap_or(0),
+            )?;
             for (i, &n) in chunk.iter().enumerate() {
-                let at = 16 + i * width;
+                let at = i.saturating_mul(width).saturating_add(16);
                 if width == 8 {
                     put64(&mut b, at, n)?;
                 } else {
-                    put32(&mut b, at, u32::try_from(n).map_err(|_| other("block number"))?)?;
+                    put32(
+                        &mut b,
+                        at,
+                        u32::try_from(n).map_err(|_| other("block number"))?,
+                    )?;
                 }
             }
             self.seal_tail(&mut b)?;
@@ -447,7 +450,7 @@ impl Journal {
             let mut last = 0usize;
             while let Some(&(home, data)) = staged.peek() {
                 let first = copies.is_empty();
-                let need = tag + if first { 16 } else { 0 };
+                let need = tag.saturating_add(if first { 16 } else { 0 });
                 if at.saturating_add(need) > bs.saturating_sub(tail) {
                     break;
                 }
@@ -462,7 +465,11 @@ impl Journal {
                 }
                 let sum = if self.checksummed() {
                     let c = crc32c(crc32c(self.seed, &sequence.to_be_bytes()), &copy);
-                    if self.incompat & F_CSUM_V3 != 0 { c } else { c & 0xFFFF }
+                    if self.incompat & F_CSUM_V3 != 0 {
+                        c
+                    } else {
+                        c & 0xFFFF
+                    }
                 } else {
                     0
                 };
@@ -470,14 +477,22 @@ impl Journal {
                 let high = u32::try_from(home >> 32).unwrap_or(0);
                 put32(&mut desc, at, low)?;
                 if self.incompat & F_CSUM_V3 != 0 {
-                    put32(&mut desc, at + 4, tflags)?;
-                    put32(&mut desc, at + 8, high)?;
-                    put32(&mut desc, at + 12, sum)?;
+                    put32(&mut desc, at.saturating_add(4), tflags)?;
+                    put32(&mut desc, at.saturating_add(8), high)?;
+                    put32(&mut desc, at.saturating_add(12), sum)?;
                 } else {
-                    put16(&mut desc, at + 4, u16::try_from(sum).unwrap_or(0))?;
-                    put16(&mut desc, at + 6, u16::try_from(tflags).unwrap_or(0))?;
+                    put16(
+                        &mut desc,
+                        at.saturating_add(4),
+                        u16::try_from(sum).unwrap_or(0),
+                    )?;
+                    put16(
+                        &mut desc,
+                        at.saturating_add(6),
+                        u16::try_from(tflags).unwrap_or(0),
+                    )?;
                     if self.wide() {
-                        put32(&mut desc, at + 8, high)?;
+                        put32(&mut desc, at.saturating_add(8), high)?;
                     }
                 }
                 last = at;
@@ -492,11 +507,12 @@ impl Journal {
             }
             // The last tag of the block says so.
             if self.incompat & F_CSUM_V3 != 0 {
-                let now = be32(&desc, last + 4)? | T_LAST;
-                put32(&mut desc, last + 4, now)?;
+                let now = be32(&desc, last.saturating_add(4))? | T_LAST;
+                put32(&mut desc, last.saturating_add(4), now)?;
             } else {
-                let now = crate::bytes::be16(&desc, last + 6)? | T_LAST as u16;
-                put16(&mut desc, last + 6, now)?;
+                let now = crate::bytes::be16(&desc, last.saturating_add(6))?
+                    | u16::try_from(T_LAST).unwrap_or(0);
+                put16(&mut desc, last.saturating_add(6), now)?;
             }
             self.seal_tail(&mut desc)?;
             out.push(pos, &desc)?;
@@ -576,10 +592,7 @@ impl Out<'_> {
 /// it. The volume's flag is the caller's to clear afterwards. A journal that
 /// is already empty is left as it is.
 pub(super) fn recover(target: &Arc<dyn BlockTarget>, sb: &Superblock) -> Result<()> {
-    let vol = Volume::new(
-        Arc::clone(target) as Arc<dyn BlockSource>,
-        sb.clone(),
-    );
+    let vol = Volume::new(Arc::clone(target) as Arc<dyn BlockSource>, sb.clone());
     let mut journal = Journal::open(&vol, true)?;
     let Some(overlay) = crate::journal::replay(&vol)? else {
         // Nothing committed. A log that was started and holds nothing valid
@@ -610,15 +623,23 @@ pub(super) fn recover(target: &Arc<dyn BlockTarget>, sb: &Superblock) -> Result<
     journal.reset(&**target, overlay.next_sequence.wrapping_add(1))
 }
 
-/// Whether the volume's features let the journal be written.
-pub(super) fn needs_journal(sb: &Superblock) -> bool {
-    sb.has_compat(crate::sb::compat::HAS_JOURNAL) || sb.has_incompat(incompat::RECOVER)
-}
-
 #[cfg(test)]
 impl Journal {
     /// Lets a transaction take at most `blocks` blocks of the log.
     pub fn limit_for_test(&mut self, blocks: u64) {
         self.cap = Some(blocks);
+    }
+}
+
+#[cfg(test)]
+impl Journal {
+    /// The volume block that holds block `log` of the log.
+    pub fn disk_block(&self, log: u64) -> u64 {
+        locate(&self.segs, log).expect("a block of the log")
+    }
+
+    /// The first block of the log that holds transactions.
+    pub fn first_log_block(&self) -> u64 {
+        u64::from(self.first)
     }
 }
