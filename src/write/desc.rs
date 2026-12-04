@@ -171,6 +171,7 @@ impl Desc {
             self.set16(0x1E, sum)?;
         }
         let len = self.raw.len();
+        txn.mark_allocation(self.block);
         txn.edit(vol, self.block)?
             .get_mut(self.offset..self.offset.saturating_add(len))
             .ok_or_else(|| other("group descriptor"))?

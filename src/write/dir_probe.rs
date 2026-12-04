@@ -21,7 +21,7 @@ use super::txn::Txn;
 use crate::Volume;
 use crate::bytes::other;
 
-const ROOT: u32 = 2;
+pub(super) const ROOT: u32 = 2;
 const FT_FILE: u8 = 1;
 
 /// One thing the volume must now list.
@@ -83,11 +83,11 @@ impl Writer {
     }
 }
 
-fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     Timestamp::from_unix(1_800_000_000, 9)
 }
 
-fn new_folder(generation: u32) -> NewFolder {
+pub(super) fn new_folder(generation: u32) -> NewFolder {
     NewFolder {
         mode: 0o755,
         uid: 0,
@@ -96,7 +96,7 @@ fn new_folder(generation: u32) -> NewFolder {
     }
 }
 
-fn with<R>(
+pub(super) fn with<R>(
     ctx: &mut Ctx<'_>,
     number: u32,
     f: impl FnOnce(&mut Folder, &mut Ctx<'_>) -> Result<R>,
@@ -108,7 +108,7 @@ fn with<R>(
 }
 
 /// A new empty file named `name` in the folder `dir`.
-fn add_file(ctx: &mut Ctx<'_>, dir: &mut Folder, name: &[u8]) -> Result<u32> {
+pub(super) fn add_file(ctx: &mut Ctx<'_>, dir: &mut Folder, name: &[u8]) -> Result<u32> {
     let number = ctx
         .alloc
         .alloc_inode(ctx.vol, ctx.txn, dir.number(), false)?;
@@ -124,7 +124,7 @@ fn add_file(ctx: &mut Ctx<'_>, dir: &mut Folder, name: &[u8]) -> Result<u32> {
 }
 
 /// Gives back the blocks and the inode of something no folder names any more.
-fn discard(ctx: &mut Ctx<'_>, target: &dyn BlockTarget, number: u32, folder: bool) -> Result<()> {
+pub(super) fn discard(ctx: &mut Ctx<'_>, target: &dyn BlockTarget, number: u32, folder: bool) -> Result<()> {
     let ino = WInode::load(ctx.vol, ctx.txn, number)?;
     let mut file = if folder {
         File::open_folder(ctx, ino)?

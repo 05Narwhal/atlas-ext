@@ -34,6 +34,15 @@ pub(crate) enum Purpose {
     Metadata,
 }
 
+/// What a transaction leaves in the allocator once it is on the volume.
+pub(super) struct Sealed {
+    clusters: u64,
+    inodes: u64,
+    /// The transaction gives back space (blocks or inodes) on the whole.
+    pub(super) gives_back: bool,
+    changed: std::collections::BTreeMap<u64, Counts>,
+}
+
 pub(crate) struct Allocator {
     pub(super) layout: Layout,
     /// The counts of every group as last written.
@@ -212,6 +221,7 @@ impl Allocator {
         let mut counts = self.counts(txn, desc.group)?;
         counts.free = free;
         desc.set_counts(counts)?;
+        txn.mark_allocation(desc.block_bitmap()?);
         txn.put(vol, desc.block_bitmap()?, map)?;
         desc.store(vol, txn)?;
         txn.counts.insert(desc.group, counts);
@@ -451,6 +461,7 @@ impl Allocator {
             desc.set_flags(desc.flags()? & !INODE_UNINIT)?;
         }
         desc.set_counts(counts)?;
+        txn.mark_allocation(desc.inode_bitmap()?);
         txn.put(vol, desc.inode_bitmap()?, map)?;
         desc.store(vol, txn)?;
         txn.counts.insert(desc.group, counts);
@@ -683,6 +694,7 @@ impl Allocator {
         let inodes = u32::try_from(inodes).map_err(|_| overflow("free inodes"))?;
         let at = to_usize(SB_OFFSET.checked_rem(vol.block_len()).unwrap_or(0))?;
         let block = sb.superblock_block();
+        txn.mark_allocation(block);
         let raw = txn
             .edit(vol, block)?
             .get_mut(at..at.saturating_add(SB_LEN))
@@ -708,32 +720,58 @@ impl Allocator {
         Ok(())
     }
 
-    /// Writes everything `txn` changed.
-    pub fn commit(&mut self, vol: &Volume, target: &dyn BlockTarget, mut txn: Txn) -> Result<()> {
+    /// Turns what `txn` freed into bitmap changes and stages the superblock
+    /// with the new totals: `txn` is then everything that is to be written.
+    /// `None` when there is nothing to write. Nothing of the allocator
+    /// changes until [`Allocator::applied`].
+    pub(super) fn prepare(&self, vol: &Volume, txn: &mut Txn) -> Result<Option<Sealed>> {
         if self.failed {
             return Err(Error::Unsupported(
                 "writing after a failed write: open the volume again".into(),
             ));
         }
-        self.seal(vol, &mut txn)?;
+        self.seal(vol, txn)?;
         if txn.counts.is_empty() && txn.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         if !txn.counts.is_empty() {
-            self.put_totals(vol, &mut txn)?;
+            self.put_totals(vol, txn)?;
         }
-        let (clusters, inodes) = self.totals(&txn);
+        let (clusters, inodes) = self.totals(txn);
         let changed = std::mem::take(&mut txn.counts);
-        if let Err(e) = txn.write_home(vol, target) {
-            self.failed = true;
-            return Err(e);
-        }
-        for (g, counts) in changed {
+        Ok(Some(Sealed {
+            gives_back: clusters > self.free_clusters || inodes > self.free_inodes,
+            clusters,
+            inodes,
+            changed,
+        }))
+    }
+
+    /// Takes over the counts of a transaction that is now on the volume.
+    pub(super) fn applied(&mut self, sealed: Sealed) {
+        for (g, counts) in sealed.changed {
             if let Some(slot) = usize::try_from(g).ok().and_then(|g| self.groups.get_mut(g)) {
                 *slot = counts;
             }
         }
-        (self.free_clusters, self.free_inodes) = (clusters, inodes);
+        (self.free_clusters, self.free_inodes) = (sealed.clusters, sealed.inodes);
+    }
+
+    /// A write failed part way: no more writes through this allocator.
+    pub(super) fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Writes everything `txn` changed, straight home (no journal).
+    pub fn commit(&mut self, vol: &Volume, target: &dyn BlockTarget, mut txn: Txn) -> Result<()> {
+        let Some(sealed) = self.prepare(vol, &mut txn)? else {
+            return Ok(());
+        };
+        if let Err(e) = txn.write_home(vol, target) {
+            self.failed = true;
+            return Err(e);
+        }
+        self.applied(sealed);
         Ok(())
     }
 }

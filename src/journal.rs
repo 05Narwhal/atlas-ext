@@ -56,11 +56,21 @@ pub(crate) struct Overlay {
     pub transactions: u32,
     /// A damaged block ended the log before its last transaction.
     pub stopped_early: bool,
+    /// The sequence number of the first transaction that is not committed:
+    /// one past the last committed one.
+    pub next_sequence: u32,
 }
 
 impl Overlay {
     pub fn replayed(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The blocks the log puts over the volume: the home block, the byte
+    /// offset of the journal's copy, and whether the copy had the journal
+    /// magic in its first four bytes zeroed (escaped).
+    pub fn committed(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+        self.blocks.iter().map(|(&b, c)| (b, c.at, c.escaped))
     }
 }
 
@@ -411,5 +421,6 @@ pub(crate) fn replay(vol: &Volume) -> Result<Option<Overlay>> {
         blocks,
         transactions,
         stopped_early: damaged,
+        next_sequence: sequence,
     }))
 }

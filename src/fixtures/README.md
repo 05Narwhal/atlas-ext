@@ -14,3 +14,5 @@
 - `inl`: ext4 with `inline_data` and 256-byte inodes, 1 KiB blocks.
 - `nft`: ext4 without the `filetype` byte in its entries.
 - `cf`: ext4 with `casefold`; the empty folder `/cf` was marked by `debugfs`.
+- `j3`, `j1`, `j4k`: clean volumes with a journal, for the write side (files made by `mke2fs -d`). `j3`: ext4, 1 KiB blocks, journal checksums v3, 64-bit journal. `j1`: ext3, 1 KiB blocks, journal without features. `j4k`: ext4, 4 KiB blocks, 16 MiB, journal v3 and 64-bit.
+- `p2`, `p4`: the same files on volumes with no journal: ext2 and ext4 without `has_journal` (1 KiB blocks), for the write side.

@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod alloc;
+mod journal;
 mod blockmap;
 mod desc;
 mod dir;
@@ -20,6 +21,7 @@ mod file;
 mod ibody;
 mod inode;
 mod layout;
+pub(crate) mod session;
 pub(crate) mod txn;
 mod verify;
 
@@ -32,6 +34,8 @@ mod file_tests;
 pub mod probe;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod journal_tests;
 
 use std::sync::Arc;
 
@@ -51,6 +55,12 @@ const STATE_ERRORS: u16 = 2;
 /// Uncommon features that are to be written (clusters, quotas, multi-mount
 /// protection) are listed here until the code that keeps each one right is in.
 pub(crate) fn refusal(sb: &Superblock) -> Option<&'static str> {
+    refusal_with(sb, false)
+}
+
+/// As [`refusal`]; with `recovering` the journal flag is not a reason (the
+/// journal is about to be applied).
+pub(super) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static str> {
     if sb.ro_compat & !ro_compat::KNOWN != 0 {
         Some("features this program does not know how to keep right")
     } else if sb.has_ro(ro_compat::READONLY) {
@@ -59,13 +69,13 @@ pub(crate) fn refusal(sb: &Superblock) -> Option<&'static str> {
         Some("writing a volume with internal quotas is not built yet")
     } else if sb.has_incompat(incompat::MMP) {
         Some("writing a volume with multi-mount protection is not built yet")
-    } else if sb.has_incompat(incompat::RECOVER) {
+    } else if !recovering && sb.has_incompat(incompat::RECOVER) {
         Some("its journal holds changes that are not yet applied")
-    } else if sb.has_ro(ro_compat::ORPHAN_PRESENT) || sb.last_orphan != 0 {
+    } else if !recovering && (sb.has_ro(ro_compat::ORPHAN_PRESENT) || sb.last_orphan != 0) {
         Some("it has unfinished deletions")
-    } else if sb.state & STATE_ERRORS != 0 {
+    } else if !recovering && sb.state & STATE_ERRORS != 0 {
         Some("it is marked as having errors: check it first")
-    } else if !sb.has_compat(compat::HAS_JOURNAL) && sb.state & STATE_CLEAN == 0 {
+    } else if !recovering && !sb.has_compat(compat::HAS_JOURNAL) && sb.state & STATE_CLEAN == 0 {
         Some("it was not cleanly unmounted: check it first")
     } else if sb.has_compat(compat::HAS_JOURNAL) && sb.journal_inode == 0 {
         Some("its journal is on another device")

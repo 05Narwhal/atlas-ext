@@ -26,6 +26,8 @@ zstd = { version = "0.14", default-features = false, optional = true }
 # Content hashes in `examples/walk.rs` (the comparison with the kernel's view). MIT OR Apache-2.0.
 sha2 = "0.10"
 zstd = { version = "0.14", default-features = false }
+# The crash-cut kit (`CutDevice`, `run_crash_cuts`).
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
 
 [lints.rust]
 unsafe_code = "forbid"

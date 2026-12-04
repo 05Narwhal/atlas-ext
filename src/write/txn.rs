@@ -30,6 +30,9 @@ pub(crate) struct Txn {
     revoked: BTreeSet<u64>,
     /// The new counts of the groups that changed.
     pub(super) counts: BTreeMap<u64, Counts>,
+    /// Staged blocks that say what is in use: bitmaps, descriptors, the
+    /// superblock.
+    allocation: BTreeSet<u64>,
 }
 
 impl Txn {
@@ -92,6 +95,32 @@ impl Txn {
         self.revoked.iter().copied()
     }
 
+    /// The revoked blocks that this transaction does not write again (a
+    /// block freed and taken anew by the same operation is written, not
+    /// revoked: a revoke cancels the copies of its own transaction too).
+    pub fn revoked_unwritten(&self) -> impl Iterator<Item = u64> {
+        self.revoked
+            .iter()
+            .copied()
+            .filter(|n| !self.staged.contains_key(n))
+    }
+
+    /// Notes that block `number` holds allocation state, which a volume
+    /// without a journal writes before or after the rest (see `write_home`).
+    pub fn mark_allocation(&mut self, number: u64) {
+        self.allocation.insert(number);
+    }
+
+    /// Whether block `number` is staged.
+    pub fn has(&self, number: u64) -> bool {
+        self.staged.contains_key(&number)
+    }
+
+    /// How many blocks are staged.
+    pub fn len(&self) -> usize {
+        self.staged.len()
+    }
+
     /// The staged blocks in ascending order.
     pub fn blocks(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.staged.iter().map(|(&n, d)| (n, d.as_slice()))
@@ -105,21 +134,51 @@ impl Txn {
     ///
     /// There is no atomicity here: the journal goes in front of this step.
     pub(super) fn write_home(self, vol: &Volume, target: &dyn BlockTarget) -> Result<()> {
+        self.write_home_ordered(vol, target, true)
+    }
+
+    /// As `write_home`, in two steps with a flush between: the allocation
+    /// state first when `allocation_first`, otherwise last. Without a journal,
+    /// a cut then leaves blocks that are marked used and named by nothing
+    /// (when the operation took space) or named by something that was
+    /// already taken off (when it gave space back), and never a name for
+    /// something that is not marked used.
+    pub(super) fn write_home_ordered(
+        self,
+        vol: &Volume,
+        target: &dyn BlockTarget,
+        allocation_first: bool,
+    ) -> Result<()> {
         let size = vol.block_len();
-        for (number, data) in self.staged {
-            let at = number
-                .checked_mul(size)
-                .ok_or_else(|| invalid("staged block", number))?;
-            let written = target.write_at(at, &data);
-            // A write that failed leaves the block unknown: read it again.
-            match written {
-                Ok(()) => vol.keep(number, data.into()),
-                Err(e) => {
-                    vol.drop_cached(number);
-                    return Err(e);
+        let allocation = &self.allocation;
+        let (alloc, rest): (Vec<_>, Vec<_>) = self
+            .staged
+            .into_iter()
+            .partition(|(n, _)| allocation.contains(n));
+        let (first, second) = if allocation_first {
+            (alloc, rest)
+        } else {
+            (rest, alloc)
+        };
+        let put = |part: Vec<(u64, Vec<u8>)>| -> Result<()> {
+            for (number, data) in part {
+                let at = number
+                    .checked_mul(size)
+                    .ok_or_else(|| invalid("staged block", number))?;
+                // A write that failed leaves the block unknown: read it again.
+                match target.write_at(at, &data) {
+                    Ok(()) => vol.keep(number, data.into()),
+                    Err(e) => {
+                        vol.drop_cached(number);
+                        return Err(e);
+                    }
                 }
             }
-        }
+            Ok(())
+        };
+        put(first)?;
+        target.flush()?;
+        put(second)?;
         target.flush()
     }
 }

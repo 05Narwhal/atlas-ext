@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The journal writer and the session: recovery of what a journal holds, the
+//! order of a commit, and the volume after a cut at every write of an
+//! operation. `e2fsck` and the kernel judge the same cuts outside the tests.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use atlas_fs_core::error::Result;
+use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NodeId, NodeKind, Stream};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, MemTarget};
+use atlas_fs_core::testkit::{CutMode, run_crash_cuts};
+
+use super::dir::Target;
+use super::dir_probe::{ROOT, add_file, discard, new_folder, now, with};
+use super::file::File;
+use super::inode::WInode;
+use super::journal::{Journal, is_too_big};
+use super::session::Session;
+use crate::Volume;
+use crate::test_image::{fixture, pattern};
+
+type Tree = BTreeMap<String, String>;
+
+/// Clean volumes with a journal of each kind.
+const JOURNALED: [&str; 4] = ["j3", "j1", "j4k", "v2"];
+/// Volumes copied while mounted: a journal to apply, and unfinished deletions.
+const PENDING: [&str; 3] = ["dirty4", "dirty3", "v2"];
+const MODES: [CutMode; 3] = [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector];
+
+fn mem(image: Vec<u8>) -> Arc<MemTarget> {
+    Arc::new(MemTarget::new(image))
+}
+
+fn dynamic(target: &Arc<MemTarget>) -> Arc<dyn BlockTarget> {
+    Arc::clone(target) as Arc<dyn BlockTarget>
+}
+
+fn open(target: &Arc<MemTarget>) -> Session {
+    Session::open(dynamic(target)).expect("open for writing")
+}
+
+fn recover_only(target: &Arc<MemTarget>) -> Result<()> {
+    Session::recover(&dynamic(target))
+}
+
+fn fnv(data: &[u8]) -> u64 {
+    data.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
+    })
+}
+
+/// Everything the volume lists, with the size and a hash of each file, as a
+/// reader that replays the journal in memory sees it.
+fn tree(image: &[u8]) -> std::result::Result<Tree, String> {
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| e.to_string())?;
+    let mut rows = Tree::new();
+    walk(&fs, fs.root(), "", &mut rows)?;
+    Ok(rows)
+}
+
+fn walk(
+    fs: &dyn FileSystem,
+    dir: NodeId,
+    path: &str,
+    rows: &mut Tree,
+) -> std::result::Result<(), String> {
+    let mut stream = fs.read_dir(dir).map_err(|e| format!("{path}: {e}"))?;
+    let mut batch = DirBatch::new();
+    loop {
+        batch.clear();
+        let progress = stream
+            .next_batch(&mut batch, 500)
+            .map_err(|e| format!("{path}: {e}"))?;
+        let found: Vec<(NodeId, String, NodeKind)> = batch
+            .iter()
+            .map(|e| (e.node, e.name.to_owned(), e.kind))
+            .collect();
+        for (node, name, kind) in found {
+            let rel = format!("{path}/{name}");
+            if rel == "/lost+found" {
+                continue;
+            }
+            if kind == NodeKind::Directory {
+                rows.insert(rel.clone(), "d".into());
+                walk(fs, node, &rel, rows)?;
+            } else if kind == NodeKind::Symlink {
+                rows.insert(rel, "l".into());
+            } else {
+                let source = fs
+                    .open(node, Stream::Data)
+                    .map_err(|e| format!("{rel}: {e}"))?;
+                let mut data = vec![0u8; usize::try_from(source.len()).unwrap_or(0)];
+                source
+                    .read_at(0, &mut data)
+                    .map_err(|e| format!("{rel}: {e}"))?;
+                rows.insert(rel, format!("f {} {:016x}", data.len(), fnv(&data)));
+            }
+        }
+        if progress == DirProgress::Done {
+            return Ok(());
+        }
+    }
+}
+
+/// The fixture with its journal applied and its flag clear.
+fn cleaned(name: &str) -> Vec<u8> {
+    let target = mem(fixture(name));
+    open(&target).close().expect("close");
+    target.snapshot()
+}
+
+fn problems(target: &Arc<MemTarget>) -> Vec<String> {
+    let s = open(target);
+    s.alloc.check_allocation(&s.vol).expect("check")
+}
+
+/// The journal of an image, as it stands (it may hold transactions).
+fn journal_of(image: &[u8]) -> Journal {
+    let src: Arc<dyn BlockSource> = Arc::new(MemSource::new(image.to_vec()));
+    let sb = crate::superblock(&*src).expect("sb");
+    Journal::open(&Volume::new(src, sb), true).expect("journal")
+}
+
+/// Where in the count of an operation's writes the superblock is written
+/// outside the journal: a sector tear there leaves a checksum that does not
+/// match (1 KiB over two sectors; the kernel has the same exposure).
+fn superblock_writes(image: &[u8], op: &mut dyn FnMut(Arc<dyn BlockTarget>) -> Result<()>) -> Vec<u64> {
+    let recorder = Arc::new(Recorder {
+        inner: mem(image.to_vec()),
+        events: Mutex::new(Vec::new()),
+    });
+    op(Arc::clone(&recorder) as Arc<dyn BlockTarget>).expect("uncut run");
+    let events = recorder.events.lock().unwrap().clone();
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Write { at, data } => Some((*at, data.len())),
+            Event::Flush => None,
+        })
+        .enumerate()
+        .filter(|(_, (at, len))| *at == 1024 && *len == 1024)
+        .map(|(i, _)| i as u64)
+        .collect()
+}
+
+/// A torn write of the superblock is the one failure a sector tear may
+/// cause that the journal cannot cover.
+fn excused(mode: CutMode, after: u64, positions: &[u64], what: &str) -> bool {
+    mode == CutMode::TearSector && positions.contains(&after) && what.contains("superblock")
+}
+
+// ---- operations, each a list of steps of one or more transactions ----
+
+type Step = Box<dyn Fn(&mut Session) -> Result<()>>;
+
+/// The file's name and inode, with nothing in it.
+fn create_file(folder: u32, name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        s.run(|ctx, _| with(ctx, folder, |d, ctx| add_file(ctx, d, name.as_bytes())))
+            .map(|_| ())
+    })
+}
+
+/// The contents of a file in the root, in as many transactions as it takes.
+fn fill_file(name: &'static str, len: usize, seed: u8) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        let data = pattern(len, seed);
+        s.write_stream(
+            n,
+            0,
+            len as u64,
+            &mut |at, buf| {
+                let at = usize::try_from(at).unwrap_or(0);
+                buf.copy_from_slice(&data[at..at + buf.len()]);
+                Ok(())
+            },
+            now(),
+        )
+    })
+}
+
+fn make_file(folder: u32, name: &'static str, len: usize, seed: u8) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = s.run(|ctx, _| with(ctx, folder, |d, ctx| add_file(ctx, d, name.as_bytes())))?;
+        if len > 0 {
+            let data = pattern(len, seed);
+            s.write_stream(
+                n,
+                0,
+                len as u64,
+                &mut |at, buf| {
+                    let at = usize::try_from(at).unwrap_or(0);
+                    buf.copy_from_slice(&data[at..at + buf.len()]);
+                    Ok(())
+                },
+                now(),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn make_folder(parent: u32, name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        s.run(|ctx, _| {
+            with(ctx, parent, |d, ctx| {
+                d.make_folder(ctx, name.as_bytes(), &new_folder(7), now())
+            })
+            .map(|_| ())
+        })
+    })
+}
+
+fn inode_of(s: &mut Session, folder: u32, name: &'static str) -> Result<u32> {
+    s.run(|ctx, _| {
+        Ok(with(ctx, folder, |d, ctx| d.find(ctx, name.as_bytes()))?
+            .expect("named entry")
+            .inode)
+    })
+}
+
+fn overwrite(name: &'static str, len: usize, seed: u8) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        let data = pattern(len, seed);
+        s.run(|ctx, t| {
+            let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+            f.write_at(ctx, t, 0, &data, now())?;
+            f.finish(ctx).map(|_| ())
+        })
+    })
+}
+
+fn shrink(name: &'static str, to: u64) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        s.run(|ctx, t| {
+            let mut f = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+            f.truncate(ctx, t, to, now())?;
+            f.finish(ctx).map(|_| ())
+        })
+    })
+}
+
+fn remove_file(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        s.run(|ctx, t| {
+            with(ctx, ROOT, |d, ctx| d.remove(ctx, name.as_bytes(), now()))?;
+            discard(ctx, t, n, false)
+        })
+    })
+}
+
+fn remove_folder(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        s.run(|ctx, t| {
+            with(ctx, ROOT, |d, ctx| {
+                d.remove(ctx, name.as_bytes(), now())?;
+                d.drop_subfolder()
+            })?;
+            discard(ctx, t, n, true)
+        })
+    })
+}
+
+fn rename(from: &'static str, to: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, from)?;
+        s.run(|ctx, _| {
+            let entry = Target {
+                inode: n,
+                file_type: 1,
+            };
+            with(ctx, ROOT, |d, ctx| d.insert(ctx, to.as_bytes(), entry, now()))?;
+            with(ctx, ROOT, |d, ctx| d.remove(ctx, from.as_bytes(), now())).map(|_| ())
+        })
+    })
+}
+
+fn move_into(name: &'static str, folder: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        let dest = inode_of(s, ROOT, folder)?;
+        s.run(|ctx, _| {
+            let entry = Target {
+                inode: n,
+                file_type: 1,
+            };
+            with(ctx, dest, |d, ctx| {
+                d.insert(ctx, name.as_bytes(), entry, now())
+            })?;
+            with(ctx, ROOT, |d, ctx| d.remove(ctx, name.as_bytes(), now())).map(|_| ())
+        })
+    })
+}
+
+/// A folder that fills a few blocks: it turns into a hashed one.
+fn many_files(count: usize) -> Step {
+    Box::new(move |s: &mut Session| {
+        s.run(|ctx, _| {
+            let dir = with(ctx, ROOT, |d, ctx| {
+                d.make_folder(ctx, b"bulk", &new_folder(9), now())
+            })?;
+            for i in 0..count {
+                let name = format!("a-fairly-long-file-name-{i:05}");
+                with(ctx, dir, |d, ctx| add_file(ctx, d, name.as_bytes()))?;
+            }
+            Ok(())
+        })
+    })
+}
+
+struct Op {
+    name: &'static str,
+    setup: Vec<Step>,
+    steps: Vec<Step>,
+    /// Rows a file may show after a cut that the steps never commit: data is
+    /// written over old data in place before the metadata commits (as the
+    /// kernel does in ordered mode), so the old size can hold new bytes.
+    partial: Vec<(&'static str, fn(&[u8], usize) -> Vec<u8>)>,
+}
+
+fn operations() -> Vec<Op> {
+    let op = |name, setup, steps| Op {
+        name,
+        setup,
+        steps,
+        partial: Vec::new(),
+    };
+    let mut all = vec![
+        op("create 0 B", vec![], vec![create_file(ROOT, "f")]),
+        op("create 1 B", vec![], vec![create_file(ROOT, "f"), fill_file("f", 1, 2)]),
+        op(
+            "create one block",
+            vec![],
+            vec![create_file(ROOT, "f"), fill_file("f", 1024, 3)],
+        ),
+        op(
+            "create 3 blocks and a byte",
+            vec![],
+            vec![create_file(ROOT, "f"), fill_file("f", 3073, 4)],
+        ),
+        op(
+            "create 200 KiB",
+            vec![],
+            vec![create_file(ROOT, "f"), fill_file("f", 200 << 10, 5)],
+        ),
+        op("create folder", vec![], vec![make_folder(ROOT, "d")]),
+        op(
+            "overwrite and grow",
+            vec![make_file(ROOT, "f", 1000, 6)],
+            vec![overwrite("f", 5000, 7)],
+        ),
+        op(
+            "shrink",
+            vec![make_file(ROOT, "f", 5000, 8)],
+            vec![shrink("f", 100)],
+        ),
+        op(
+            "remove file",
+            vec![make_file(ROOT, "f", 3000, 9)],
+            vec![remove_file("f")],
+        ),
+        op(
+            "remove folder",
+            vec![make_folder(ROOT, "d")],
+            vec![remove_folder("d")],
+        ),
+        op(
+            "rename in place",
+            vec![make_file(ROOT, "old", 700, 10)],
+            vec![rename("old", "new-name-that-is-longer")],
+        ),
+        op(
+            "move across folders",
+            vec![make_folder(ROOT, "d"), make_file(ROOT, "f", 900, 11)],
+            vec![move_into("f", "d")],
+        ),
+        op("a folder that grows an index", vec![], vec![many_files(180)]),
+    ];
+    for o in &mut all {
+        if o.name == "overwrite and grow" {
+            // The new bytes are over the old ones before the size changes.
+            o.partial = vec![("f", |old, _| pattern(5000, 7)[..old.len()].to_vec())];
+        } else if o.name == "shrink" {
+            // The rest of the last block is zeroed before the size changes.
+            o.partial = vec![("f", |old, bs| {
+                let mut torn = old.to_vec();
+                if let Some(rest) = torn.get_mut(100..bs.min(old.len())) {
+                    rest.fill(0);
+                }
+                torn
+            })];
+        }
+    }
+    all
+}
+
+/// The bytes of the file `name` in the root.
+fn file_bytes(image: &[u8], name: &str) -> Vec<u8> {
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).expect("mount");
+    let node = fs.lookup(fs.root(), name).expect("lookup").expect("file");
+    let source = fs.open(node, Stream::Data).expect("open");
+    let mut data = vec![0u8; usize::try_from(source.len()).unwrap()];
+    source.read_at(0, &mut data).expect("read");
+    data
+}
+
+fn run_steps(target: &Arc<MemTarget>, steps: &[Step]) {
+    let mut s = open(target);
+    for step in steps {
+        step(&mut s).expect("step");
+    }
+    s.close().expect("close");
+}
+
+/// The trees an operation may be found in after a cut: the volume as the
+/// operation found it, and after each of its steps.
+fn allowed(image: &[u8], op: &Op) -> Vec<Tree> {
+    let target = mem(image.to_vec());
+    let mut out = vec![tree(&target.snapshot()).expect("before")];
+    for step in &op.steps {
+        run_steps(&target, std::slice::from_ref(step));
+        out.push(tree(&target.snapshot()).expect("after step"));
+    }
+    let bs = usize::try_from(crate::superblock(&MemSource::new(image.to_vec())).expect("sb").block_size).unwrap();
+    for (name, torn) in &op.partial {
+        let old = file_bytes(image, name);
+        let new = torn(&old, bs);
+        // A write that was cut or torn at a sector got only its first sectors there.
+        let ends = (0..=new.len()).step_by(512).chain([new.len()]);
+        for k in ends {
+            let mut mixed = new[..k].to_vec();
+            mixed.extend_from_slice(&old[k..]);
+            let mut state = out[0].clone();
+            state.insert(format!("/{name}"), format!("f {} {:016x}", mixed.len(), fnv(&mixed)));
+            if !out.contains(&state) {
+                out.push(state);
+            }
+        }
+    }
+    out
+}
+
+fn prepared(base: &[u8], op: &Op) -> Vec<u8> {
+    let target = mem(base.to_vec());
+    run_steps(&target, &op.setup);
+    target.snapshot()
+}
+
+/// What must hold of an image a cut left: it reads, the journal's in-memory
+/// replay shows one of the allowed trees, and opening it for writing (which
+/// applies the journal) shows the same tree and an allocation that agrees
+/// with itself; a second open changes nothing.
+fn judge(allowed: &[Tree], image: &[u8]) -> std::result::Result<(), String> {
+    let seen = tree(image).map_err(|e| format!("reading the cut image: {e}"))?;
+    if !allowed.contains(&seen) {
+        return Err(format!(
+            "a tree that is none of the {} allowed",
+            allowed.len()
+        ));
+    }
+    let target = mem(image.to_vec());
+    let s = Session::open(dynamic(&target)).map_err(|e| format!("opening for writing: {e}"))?;
+    let found = s
+        .alloc
+        .check_allocation(&s.vol)
+        .map_err(|e| e.to_string())?;
+    if !found.is_empty() {
+        return Err(format!("allocation: {found:?}"));
+    }
+    s.close().map_err(|e| e.to_string())?;
+    let after = tree(&target.snapshot()).map_err(|e| format!("after recovery: {e}"))?;
+    if after != seen {
+        return Err("recovery changed what the journal's replay showed".into());
+    }
+    let again = mem(target.snapshot());
+    let s = Session::open(dynamic(&again)).map_err(|e| format!("second open: {e}"))?;
+    s.close().map_err(|e| e.to_string())?;
+    if again.snapshot() != target.snapshot() {
+        return Err("a second open changed the volume".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_applies_what_the_readers_replay_shows() {
+    for name in PENDING {
+        let raw = fixture(name);
+        let shown = tree(&raw).expect("replayed view");
+        let target = mem(raw.clone());
+        recover_only(&target).expect("recover");
+        let after = target.snapshot();
+        assert_ne!(after, raw, "{name}: recovery wrote nothing");
+        assert_eq!(tree(&after).expect("after"), shown, "{name}");
+        let sb = crate::superblock(&MemSource::new(after.clone())).expect("sb");
+        assert!(!sb.has_incompat(crate::sb::incompat::RECOVER), "{name}");
+        // The journal is empty now and so a plain read has nothing to replay.
+        let fs = crate::mount(Arc::new(MemSource::new(after))).expect("mount");
+        assert_eq!(fs.replayed_blocks(), 0, "{name}");
+        let again = mem(target.snapshot());
+        recover_only(&again).expect("second");
+        assert_eq!(again.snapshot(), target.snapshot(), "{name}: idempotent");
+    }
+}
+
+#[test]
+fn recovery_survives_a_cut_anywhere() {
+    for name in PENDING {
+        let raw = fixture(name);
+        let shown = tree(&raw).expect("replayed view");
+        let positions = superblock_writes(&raw, &mut |d| Session::recover(&d));
+        for mode in MODES {
+            let report = run_crash_cuts(
+                mode,
+                &mut || raw.clone(),
+                &mut |device: Arc<dyn BlockTarget>| Session::recover(&device),
+                &mut |after, image| {
+                    keep(&format!("recover-{name}-{mode:?}"), after, image);
+                    let result = (|| -> std::result::Result<(), String> {
+                        if tree(image)? != shown {
+                            return Err("the replayed view changed".into());
+                        }
+                        let target = mem(image.to_vec());
+                        recover_only(&target).map_err(|e| e.to_string())?;
+                        if tree(&target.snapshot())? != shown {
+                            return Err("recovery changed the tree".into());
+                        }
+                        let again = mem(target.snapshot());
+                        recover_only(&again).map_err(|e| e.to_string())?;
+                        if again.snapshot() != target.snapshot() {
+                            return Err("a second recovery changed the volume".into());
+                        }
+                        Ok(())
+                    })();
+                    match result {
+                        Err(e) if excused(mode, after, &positions, &e) => Ok(()),
+                        other => other,
+                    }
+                },
+            )
+            .expect("uncut run");
+            assert!(report.is_clean(), "{name} {mode:?}: {report}");
+        }
+    }
+}
+
+#[test]
+fn every_operation_survives_a_cut_anywhere() {
+    for name in JOURNALED {
+        let base = cleaned(name);
+        for op in operations() {
+            let image = prepared(&base, &op);
+            let ok = allowed(&image, &op);
+            let run = |device: Arc<dyn BlockTarget>| -> Result<()> {
+                let mut s = Session::open(device)?;
+                for step in &op.steps {
+                    step(&mut s)?;
+                }
+                s.close()
+            };
+            let positions = superblock_writes(&image, &mut |d| run(d));
+            for mode in MODES {
+                let report = run_crash_cuts(
+                    mode,
+                    &mut || image.clone(),
+                    &mut |device: Arc<dyn BlockTarget>| run(device),
+                    &mut |after, cut| {
+                        keep(&format!("{name}-{}-{mode:?}", op.name), after, cut);
+                        match judge(&ok, cut) {
+                        Err(e) if excused(mode, after, &positions, &e) => Ok(()),
+                        other => other,
+                        }
+                    },
+                )
+                .expect("uncut run");
+                assert!(
+                    report.is_clean(),
+                    "{name} / {} / {mode:?}: {report}",
+                    op.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_uncut_operation_ends_clean_and_empty() {
+    for name in JOURNALED {
+        let base = cleaned(name);
+        for op in operations() {
+            let target = mem(prepared(&base, &op));
+            run_steps(&target, &op.steps);
+            keep(&format!("final-{name}-{}", op.name), 0, &target.snapshot());
+            let sb = crate::superblock(&MemSource::new(target.snapshot())).expect("sb");
+            assert!(
+                !sb.has_incompat(crate::sb::incompat::RECOVER),
+                "{name} {}",
+                op.name
+            );
+            let found = problems(&target);
+            assert!(found.is_empty(), "{name} / {}: {found:?}", op.name);
+            let (vol, _) = super::open(dynamic(&target)).expect("open");
+            Journal::open(&vol, false).expect("journal empty");
+            assert!(!tree(&target.snapshot()).expect("tree").is_empty());
+        }
+    }
+}
+
+// ---- the order of a commit ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Write { at: u64, data: Vec<u8> },
+    Flush,
+}
+
+/// A target that remembers the order of what is done to it.
+struct Recorder {
+    inner: Arc<MemTarget>,
+    events: Mutex<Vec<Event>>,
+}
+
+impl BlockSource for Recorder {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl BlockTarget for Recorder {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Event::Write {
+                at: offset,
+                data: buf.to_vec(),
+            });
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&self) -> Result<()> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Event::Flush);
+        self.inner.flush()
+    }
+}
+
+const MAGIC: [u8; 4] = [0xC0, 0x3B, 0x39, 0x98];
+
+#[test]
+fn a_commit_flushes_between_the_log_the_commit_block_and_the_checkpoint() {
+    for name in JOURNALED {
+        let base = cleaned(name);
+        let inner = mem(base);
+        let recorder = Arc::new(Recorder {
+            inner: Arc::clone(&inner),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut s = Session::open(Arc::clone(&recorder) as Arc<dyn BlockTarget>).unwrap();
+        let bs = s.vol.block_len();
+        s.run(|ctx, _| with(ctx, ROOT, |d, ctx| add_file(ctx, d, b"f")))
+            .unwrap();
+        s.close().unwrap();
+        let journal = journal_of(&inner.snapshot());
+        let events = recorder.events.lock().unwrap().clone();
+        let in_log = |at: u64, len: usize| {
+            let first = at / bs;
+            let last = (at + len as u64 - 1) / bs;
+            (first..=last).all(|b| journal.holds(b))
+        };
+        let writes: Vec<(usize, u64, usize, &[u8])> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                Event::Write { at, data } => Some((i, *at, data.len(), data.as_slice())),
+                Event::Flush => None,
+            })
+            .collect();
+        // The commit block: a journal block of type 2.
+        let commits: Vec<usize> = writes
+            .iter()
+            .filter(|(_, at, len, d)| {
+                in_log(*at, *len)
+                    && d.get(..4) == Some(&MAGIC[..])
+                    && d.get(4..8) == Some(&[0, 0, 0, 2])
+            })
+            .map(|w| w.0)
+            .collect();
+        assert_eq!(commits.len(), 1, "{name}: one commit block");
+        let commit = commits[0];
+        let flush_between = |from: usize, to: usize| events[from..to].contains(&Event::Flush);
+        // Log writes (descriptors, copies, the superblock that starts the
+        // log) all come before the commit block, with a flush after them.
+        let log_before: Vec<usize> = writes
+            .iter()
+            .filter(|(i, at, len, _)| *i < commit && in_log(*at, *len))
+            .map(|w| w.0)
+            .collect();
+        assert!(!log_before.is_empty(), "{name}");
+        let last_log = *log_before.last().unwrap();
+        assert!(
+            flush_between(last_log, commit),
+            "{name}: flush before the commit block"
+        );
+        // Home writes come after the commit block, with a flush before them.
+        let home_after: Vec<usize> = writes
+            .iter()
+            .filter(|(i, at, len, _)| *i > commit && !in_log(*at, *len))
+            .map(|w| w.0)
+            .collect();
+        // The closing write of the flag is the last of these.
+        assert!(home_after.len() >= 2, "{name}");
+        assert!(
+            flush_between(commit, home_after[0]),
+            "{name}: flush after the commit block"
+        );
+        // The journal is emptied only after the checkpoint is flushed.
+        let reset = writes
+            .iter()
+            .filter(|(i, at, len, _)| *i > commit && in_log(*at, *len))
+            .map(|w| w.0)
+            .next_back()
+            .unwrap();
+        let last_checkpoint = *home_after.iter().rfind(|&&i| i < reset).unwrap();
+        assert!(
+            flush_between(last_checkpoint, reset),
+            "{name}: flush before emptying"
+        );
+        // The flag is set before anything of the log is written and cleared
+        // after the journal is emptied, each followed by a flush.
+        let sb_writes: Vec<usize> = writes
+            .iter()
+            .filter(|(_, at, len, _)| *at == 1024 && *len == 1024)
+            .map(|w| w.0)
+            .collect();
+        assert!(sb_writes.len() >= 2, "{name}");
+        assert!(sb_writes[0] < log_before[0] && flush_between(sb_writes[0], log_before[0]));
+        let closing = *sb_writes.last().unwrap();
+        assert!(closing > reset && flush_between(reset, closing));
+        assert!(events[closing..].contains(&Event::Flush));
+    }
+}
+
+// ---- escapes, limits ----
+
+#[test]
+fn a_block_that_starts_like_the_journal_is_escaped_and_comes_back() {
+    for name in JOURNALED {
+        let base = cleaned(name);
+        let bs = u64::from(
+            crate::superblock(&MemSource::new(base.clone()))
+                .unwrap()
+                .block_size,
+        );
+        let mut data = vec![0u8; usize::try_from(bs).unwrap()];
+        data[..4].copy_from_slice(&MAGIC);
+        let tail = pattern(data.len() - 4, 1);
+        data[4..].copy_from_slice(&tail);
+        // The block the allocator would hand to a structure first.
+        let put = |s: &mut Session, data: Vec<u8>| -> Result<u64> {
+            let mut got = 0;
+            s.run(|ctx, _| {
+                let runs = ctx.alloc.alloc_blocks(
+                    ctx.vol,
+                    ctx.txn,
+                    0,
+                    1,
+                    super::alloc::Purpose::Metadata,
+                )?;
+                got = runs[0].start;
+                ctx.txn.put(ctx.vol, got, data)
+            })?;
+            Ok(got)
+        };
+        let probe = mem(base.clone());
+        let mut s = open(&probe);
+        let block = put(&mut s, data.clone()).unwrap();
+        s.close().unwrap();
+        let read = |image: &[u8], b: u64| {
+            image[usize::try_from(b * bs).unwrap()..usize::try_from((b + 1) * bs).unwrap()]
+                .to_vec()
+        };
+        assert_eq!(read(&probe.snapshot(), block), data, "{name}: written home");
+        // A cut anywhere: replay (ours, in memory, and the session's
+        // recovery) gives the block back with its magic, or leaves it alone.
+        let cuts = run_crash_cuts(
+            CutMode::Fail,
+            &mut || base.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let mut s = Session::open(device)?;
+                put(&mut s, data.clone())?;
+                s.close()
+            },
+            &mut |after, image| {
+                let target = mem(image.to_vec());
+                let src: Arc<dyn BlockSource> = Arc::new(MemSource::new(image.to_vec()));
+                let sb = crate::superblock(&*src).map_err(|e| e.to_string())?;
+                let vol = Volume::new(src, sb);
+                let replayed = match crate::journal::replay(&vol).map_err(|e| e.to_string())? {
+                    Some(o) => {
+                        let mut buf = vec![0u8; usize::try_from(bs).unwrap()];
+                        o.read_at(block * bs, &mut buf).map_err(|e| e.to_string())?;
+                        buf
+                    }
+                    None => read(image, block),
+                };
+                recover_only(&target).map_err(|e| e.to_string())?;
+                let recovered = read(&target.snapshot(), block);
+                if replayed != recovered {
+                    return Err(format!("after {after}: replay and recovery differ"));
+                }
+                if recovered != data && recovered != read(&base, block) {
+                    return Err("a block that is neither old nor new".into());
+                }
+                Ok(())
+            },
+        )
+        .expect("uncut run");
+        assert!(cuts.is_clean(), "{name}: {cuts}");
+    }
+}
+
+#[test]
+fn too_large_a_transaction_is_refused_before_anything_is_written() {
+    let base = cleaned("j3");
+    let target = mem(base.clone());
+    let mut s = open(&target);
+    s.limit_journal_for_test(12);
+    let err = many_files(60)(&mut s).expect_err("too big");
+    assert!(is_too_big(&err), "{err}");
+    s.close().unwrap();
+    assert_eq!(target.snapshot(), base, "nothing was written");
+}
+
+#[test]
+fn a_long_write_is_split_into_transactions_that_fit() {
+    let base = cleaned("j3");
+    let target = mem(base);
+    let mut s = open(&target);
+    make_file(ROOT, "f", 0, 1)(&mut s).unwrap();
+    let sequence = |t: &Arc<MemTarget>| journal_of(&t.snapshot()).sequence();
+    let before = sequence(&target);
+    // A journal that takes only a few blocks per commit.
+    s.limit_journal_for_test(10);
+    let n = inode_of(&mut s, ROOT, "f").unwrap();
+    let data = pattern(600 << 10, 3);
+    s.write_stream(
+        n,
+        0,
+        data.len() as u64,
+        &mut |at, buf| {
+            let at = usize::try_from(at).unwrap();
+            buf.copy_from_slice(&data[at..at + buf.len()]);
+            Ok(())
+        },
+        now(),
+    )
+    .unwrap();
+    s.close().unwrap();
+    let rows = tree(&target.snapshot()).unwrap();
+    assert_eq!(rows["/f"], format!("f {} {:016x}", data.len(), fnv(&data)));
+    assert!(problems(&target).is_empty());
+    // One transaction would not have done: the journal's counter says so.
+    assert!(sequence(&target).wrapping_sub(before) >= 2);
+}
+
+#[test]
+fn a_session_that_failed_leaves_the_flag_for_the_next_open() {
+    let base = cleaned("v2");
+    let inner = mem(base);
+    let device = Arc::new(atlas_fs_core::testkit::CutDevice::new(
+        dynamic(&inner),
+        3,
+        CutMode::Fail,
+    ));
+    let mut s = Session::open(device).unwrap();
+    assert!(make_file(ROOT, "f", 100, 1)(&mut s).is_err());
+    // Writing on after a failure is refused, and so is closing it clean.
+    assert!(make_file(ROOT, "g", 100, 1)(&mut s).is_err());
+    s.close().unwrap();
+    let sb = crate::superblock(&MemSource::new(inner.snapshot())).unwrap();
+    assert!(sb.has_incompat(crate::sb::incompat::RECOVER));
+    // The next open recovers and the volume is whole.
+    open(&inner).close().unwrap();
+    assert!(problems(&inner).is_empty());
+}
+
+// ---- volumes with no journal ----
+
+const PLAIN: [&str; 2] = ["p2", "p4"];
+
+fn state_of(image: &[u8]) -> u16 {
+    maybe_state(image).expect("sb")
+}
+
+fn maybe_state(image: &[u8]) -> Option<u16> {
+    crate::superblock(&MemSource::new(image.to_vec()))
+        .ok()
+        .map(|sb| sb.state)
+}
+
+#[test]
+fn a_volume_without_a_journal_is_flagged_while_it_is_written() {
+    for name in PLAIN {
+        for op in operations() {
+            let target = mem(prepared(&fixture(name), &op));
+            assert_eq!(state_of(&target.snapshot()) & 1, 1, "{name} starts clean");
+            let mut s = open(&target);
+            assert!(s.capacity().is_none());
+            for step in &op.steps {
+                step(&mut s).expect("step");
+            }
+            // Mid-session the flag is down; after the close it is up again.
+            assert_eq!(state_of(&target.snapshot()) & 1, 0, "{name} {}", op.name);
+            s.close().unwrap();
+            assert_eq!(state_of(&target.snapshot()) & 1, 1, "{name} {}", op.name);
+            let found = problems(&target);
+            assert!(found.is_empty(), "{name} / {}: {found:?}", op.name);
+            assert!(tree(&target.snapshot()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn a_cut_without_a_journal_leaves_a_volume_that_reads_and_is_refused_until_it_is_checked() {
+    for name in PLAIN {
+        for op in operations() {
+            let image = prepared(&fixture(name), &op);
+            for mode in MODES {
+                let report = run_crash_cuts(
+                    mode,
+                    &mut || image.clone(),
+                    &mut |device: Arc<dyn BlockTarget>| {
+                        let mut s = Session::open(device)?;
+                        for step in &op.steps {
+                            step(&mut s)?;
+                        }
+                        s.close()
+                    },
+                    &mut |after, cut| {
+                        keep(&format!("plain-{name}-{}-{mode:?}", op.name), after, cut);
+                        // It still reads, whatever it now holds (the reader
+                        // never panics: a half-made file is a smaller tree
+                        // or an error, not a crash).
+                        let _ = tree(cut);
+                        let target = mem(cut.to_vec());
+                        // A torn superblock is refused whatever it says.
+                        let Some(state) = maybe_state(cut) else {
+                            return Session::open(dynamic(&target))
+                                .map(|_| ())
+                                .err()
+                                .map(|_| ())
+                                .ok_or_else(|| "a torn superblock was opened".to_owned());
+                        };
+                        let dirty = state & 1 == 0;
+                        match Session::open(dynamic(&target)) {
+                            Ok(_) if dirty => Err("a volume left dirty was opened".into()),
+                            Err(_) if !dirty => Err("a clean volume was refused".into()),
+                            _ => Ok(()),
+                        }
+                    },
+                )
+                .expect("uncut run");
+                assert!(report.is_clean(), "{name} / {} / {mode:?}: {report}", op.name);
+            }
+        }
+    }
+}
+
+// ---- images for the outside checkers ----
+
+/// With `ATLAS_EXT_CUT_DIR` set, keeps every distinct image a cut left (and
+/// every finished one), zstd-packed, for `e2fsck` and the kernel to judge:
+/// `tools` in `X:\disk-atlas-testing\y4-e\e4`.
+fn keep(tag: &str, after: u64, image: &[u8]) {
+    let Ok(dir) = std::env::var("ATLAS_EXT_CUT_DIR") else {
+        return;
+    };
+    let slug: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = std::path::Path::new(&dir).join(format!("{slug}-{after}-{:016x}.img.zst", fnv(image)));
+    if !path.exists() {
+        let packed = zstd::encode_all(image, 3).expect("pack");
+        std::fs::write(path, packed).expect("keep");
+    }
+}
