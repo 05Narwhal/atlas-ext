@@ -1267,3 +1267,55 @@ fn tree_lossy(image: &[u8]) -> Tree {
     }
     rows
 }
+
+#[test]
+fn a_files_data_is_flushed_before_the_commit_block() {
+    // Ordered mode: the bytes a transaction's metadata names are on the
+    // medium before the commit block that makes the metadata count.
+    for name in JOURNALED {
+        let base = cleaned(name);
+        let inner = mem(base);
+        let recorder = Arc::new(Recorder {
+            inner: Arc::clone(&inner),
+            events: Mutex::new(Vec::new()),
+        });
+        let mut s = Session::open(Arc::clone(&recorder) as Arc<dyn BlockTarget>).unwrap();
+        create_file(ROOT, "f")(&mut s).unwrap();
+        let data = pattern(5000, 9);
+        let n = inode_of(&mut s, ROOT, "f").unwrap();
+        let mark = recorder.events.lock().unwrap().len();
+        s.run(|ctx, target| {
+            let mut file = File::open(ctx, WInode::load(ctx.vol, ctx.txn, n)?)?;
+            file.write_at(ctx, target, 0, &data, now())?;
+            file.finish(ctx).map(|_| ())
+        })
+        .unwrap();
+        let events: Vec<Event> = recorder.events.lock().unwrap()[mark..].to_vec();
+        s.close().unwrap();
+        let journal = journal_of(&inner.snapshot());
+        let bs = u64::try_from(block_len_of(&inner.snapshot())).unwrap();
+        let in_log = |at: u64| journal.holds(at / bs);
+        // The commit block: the write to a log block whose type is 2.
+        let commit = events
+            .iter()
+            .position(|e| {
+                matches!(e, Event::Write { at, data }
+                    if in_log(*at) && data.get(..4) == Some(&MAGIC[..])
+                        && data.get(4..8) == Some(&2u32.to_be_bytes()[..]))
+            })
+            .expect("a commit block");
+        // The write that carries the file's bytes: before the log is begun
+        // and not into it.
+        let carried = events[..commit]
+            .iter()
+            .position(|e| {
+                matches!(e, Event::Write { at, data: d }
+                    if !in_log(*at) && d.len() >= 1024 && d.windows(64).any(|w| data.windows(64).next() == Some(w)))
+            })
+            .expect("the file's data is written before the commit block");
+        assert!(
+            events[carried..commit].contains(&Event::Flush),
+            "{name}: no flush between the data and the commit block"
+        );
+    }
+}
