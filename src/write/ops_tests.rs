@@ -97,7 +97,9 @@ fn run_volume(name: &str) {
     let mut model = state(&fs);
     let before = fs.identity().expect("identity");
     let sizes = [0usize, 1, 60, 61, 1023, 1024, 4097, 70_000, 400_000];
-    let top = w.create_dir(root, "ops", &NewTimes::default()).expect("dir");
+    let top = w
+        .create_dir(root, "ops", &NewTimes::default())
+        .expect("dir");
     model.insert("/ops".into(), None);
     judged(&fs, "folder");
     for (i, &n) in sizes.iter().enumerate() {
@@ -137,7 +139,9 @@ fn run_volume(name: &str) {
     assert_eq!(state(&fs), model, "{name}: rename and move");
     judged(&fs, "rename and move");
     // A folder moves with its content, and cannot move into itself.
-    let inner = w.create_dir(sub, "inner", &NewTimes::default()).expect("inner");
+    let inner = w
+        .create_dir(sub, "inner", &NewTimes::default())
+        .expect("inner");
     model.insert("/ops/sub/inner".into(), None);
     let err = w.rename(top, inner, "loop").expect_err("into itself");
     assert!(matches!(err, Error::InvalidName { .. }), "{err:?}");
@@ -161,8 +165,14 @@ fn run_volume(name: &str) {
     w.set_mode(f2, 0o600).expect("mode");
     w.set_owner(f2, 1234, 5678).expect("owner");
     let t = Timestamp::from_unix(1_600_000_000, 0);
-    w.set_times(f2, &SetTimes { modified: Some(t), ..SetTimes::default() })
-        .expect("times");
+    w.set_times(
+        f2,
+        &SetTimes {
+            modified: Some(t),
+            ..SetTimes::default()
+        },
+    )
+    .expect("times");
     let md = fs.metadata(f2).expect("metadata");
     let o = md.owner.expect("owner");
     assert_eq!((o.user, o.group, o.mode & 0o7777), (1234, 5678, 0o600));
@@ -176,7 +186,8 @@ fn run_volume(name: &str) {
             node = fs.lookup(node, part).expect("lookup").expect("there");
         }
         if path.starts_with("/ops") || path.starts_with("/sub2") {
-            w.remove(node).unwrap_or_else(|e| panic!("{name}: remove {path}: {e}"));
+            w.remove(node)
+                .unwrap_or_else(|e| panic!("{name}: remove {path}: {e}"));
             model.remove(&path);
             assert_eq!(state(&fs), model, "{name}: remove {path}");
         }
@@ -203,4 +214,61 @@ fn operations_on_a_volume_without_a_journal() {
 #[test]
 fn operations_on_a_volume_with_bigalloc_clusters() {
     run_volume("cluster");
+}
+
+#[test]
+fn the_check_names_a_link_count_that_is_wrong() {
+    use super::inode::WInode;
+    use super::session::Session;
+
+    let target = Arc::new(MemTarget::new(fixture("j4k")));
+    let number = {
+        let fs = mount_writable(
+            Arc::clone(&target) as Arc<dyn BlockTarget>,
+            WriteOptions::default(),
+        )
+        .expect("mount");
+        let node = put(&fs, fs.root(), "victim", &pattern(100, 1));
+        fs.writer().expect("writer").close().expect("close");
+        u32::try_from(node.0).expect("inode")
+    };
+    let mut s = Session::open(Arc::clone(&target) as Arc<dyn BlockTarget>).expect("open");
+    let clean = super::check::check(&mut s).expect("check");
+    assert!(clean.problems.is_empty(), "{:?}", clean.problems);
+    s.run(|ctx, _| {
+        let mut ino = WInode::load(ctx.vol, ctx.txn, number)?;
+        ino.set_links(5)?;
+        ino.store(ctx.vol, ctx.txn)
+    })
+    .expect("damage");
+    let report = super::check::check(&mut s).expect("check");
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.message.contains("5 links, 1 names")),
+        "{:?}",
+        report.problems
+    );
+}
+
+#[test]
+fn a_name_that_cannot_be_stored_is_refused_before_anything_is_written() {
+    let (target, fs) = bed("j4k");
+    let w = fs.writer().expect("writer");
+    let before = target.snapshot();
+    for name in ["", ".", "..", "a/b", "a\0b", &"x".repeat(256)] {
+        assert!(
+            matches!(
+                w.create_dir(fs.root(), name, &NewTimes::default()),
+                Err(Error::InvalidName { .. })
+            ),
+            "{name:?}"
+        );
+    }
+    assert!(
+        w.rename(fs.root(), fs.root(), "x").is_err(),
+        "the top folder stays"
+    );
+    assert_eq!(target.snapshot(), before, "nothing was written");
 }

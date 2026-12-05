@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    Allowed, AllocationMap, CheckReport, DirBatch, DirProgress, DirStream, Extent, FileSystem,
+    AllocationMap, Allowed, CheckReport, DirBatch, DirProgress, DirStream, Extent, FileSystem,
     FileSystemWrite, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, SetTimes, Stream,
     Timestamp, UnixMeta, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
 };
@@ -158,7 +158,10 @@ impl ExtWrite {
         s.run(|ctx, _| {
             if let Some((dir, name)) = seen {
                 let folder = Folder::open(ctx, dir)?;
-                if folder.find(ctx, name.as_bytes())?.is_some_and(|t| t.inode == number) {
+                if folder
+                    .find(ctx, name.as_bytes())?
+                    .is_some_and(|t| t.inode == number)
+                {
                     return Ok((dir, name.into_bytes()));
                 }
             }
@@ -209,13 +212,7 @@ impl ExtWrite {
         }
     }
 
-    fn new_dir(
-        &self,
-        parent: NodeId,
-        name: &str,
-        times: &NewTimes,
-        meta: Meta,
-    ) -> Result<NodeId> {
+    fn new_dir(&self, parent: NodeId, name: &str, times: &NewTimes, meta: Meta) -> Result<NodeId> {
         let bytes = valid_name(name)?;
         let dir = Self::dir_number(parent)?;
         let at = now();
@@ -239,9 +236,8 @@ impl ExtWrite {
         let dir = Self::dir_number(parent)?;
         let at = now();
         let dates = Self::dates(times);
-        let made = self.change(|s| {
-            ops::make_file(s, dir, bytes, len, data, &dates, meta, progress, at)
-        })?;
+        let made =
+            self.change(|s| ops::make_file(s, dir, bytes, len, data, &dates, meta, progress, at))?;
         note(&self.names, u64::from(made), dir, name);
         Ok(NodeId(u64::from(made)))
     }

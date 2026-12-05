@@ -10,6 +10,7 @@
 
 pub(crate) mod alloc;
 mod blockmap;
+pub(crate) mod check;
 mod desc;
 pub(crate) mod dir;
 #[cfg(any(test, feature = "test-util"))]
@@ -21,7 +22,6 @@ mod ibody;
 pub(crate) mod inode;
 mod journal;
 mod layout;
-pub(crate) mod check;
 pub(crate) mod ops;
 pub(crate) mod session;
 pub(crate) mod txn;

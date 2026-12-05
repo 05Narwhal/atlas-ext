@@ -67,7 +67,10 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
             for (name, t) in entries {
                 let shown = String::from_utf8_lossy(&name).into_owned();
                 if t.inode == 0 || t.inode > ctx.vol.sb.inodes {
-                    problems.push(format!("folder {number}: \"{shown}\" names inode {}", t.inode));
+                    problems.push(format!(
+                        "folder {number}: \"{shown}\" names inode {}",
+                        t.inode
+                    ));
                     continue;
                 }
                 let n = names.entry(t.inode).or_insert(0);
@@ -91,7 +94,11 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
                     checked = checked.saturating_add(1);
                     if mode == 0x8000
                         && let Ok(file) = File::open(ctx, ino)
-                        && let Ok(runs) = file.runs(ctx, 0, file.size().div_ceil(ctx.vol.block_len()).saturating_add(1))
+                        && let Ok(runs) = file.runs(
+                            ctx,
+                            0,
+                            file.size().div_ceil(ctx.vol.block_len()).saturating_add(1),
+                        )
                     {
                         for r in runs {
                             let end = r.pblk.saturating_add(r.len);
@@ -119,7 +126,11 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
             let links = u32::from(ino.links());
             let folder = ino.mode() & 0xF000 == 0x4000;
             if folder {
-                let want = subfolders.get(&number).copied().unwrap_or(0).saturating_add(2);
+                let want = subfolders
+                    .get(&number)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(2);
                 let counted = ino.links() == DIR_NLINK_OFF
                     && ctx.vol.sb.has_ro(crate::sb::ro_compat::DIR_NLINK);
                 if !counted && links != want {

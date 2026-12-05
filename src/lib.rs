@@ -85,13 +85,13 @@ mod hash;
 mod inode;
 mod journal;
 mod map;
+mod mount_write;
 mod sb;
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-util"))]
 pub mod write;
 #[cfg(not(any(test, feature = "test-util")))]
 mod write;
-mod mount_write;
 mod xattr;
 
 pub use mount_write::{ExtWrite, WriteOptions, mount_writable, write_check};

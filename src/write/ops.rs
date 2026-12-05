@@ -302,9 +302,8 @@ pub(crate) fn replace_data(
 /// Cuts file `number` down to nothing in steps the journal takes.
 fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()> {
     let bs = s.vol.block_len();
-    let size_of = |s: &mut Session| {
-        s.run(|ctx, _| Ok(WInode::load(ctx.vol, ctx.txn, number)?.size()))
-    };
+    let size_of =
+        |s: &mut Session| s.run(|ctx, _| Ok(WInode::load(ctx.vol, ctx.txn, number)?.size()));
     let mut cur = size_of(s)?;
     let mut to = 0u64;
     while cur > 0 {
@@ -369,9 +368,9 @@ fn unlink_in(
     now: Timestamp,
 ) -> Result<()> {
     let mut dir = open_folder(ctx, parent)?;
-    let found = dir
-        .find(ctx, name)?
-        .ok_or_else(|| Error::NotFound { node: u64::from(parent) })?;
+    let found = dir.find(ctx, name)?.ok_or_else(|| Error::NotFound {
+        node: u64::from(parent),
+    })?;
     let ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;
     not_locked(&ino)?;
     let folder = ino.mode() & 0xF000 == 0x4000;
@@ -404,9 +403,9 @@ pub(crate) fn unlink(s: &mut Session, parent: u32, name: &[u8], now: Timestamp) 
             // the file's last name may do that.
             let number = s.run(|ctx, _| {
                 let dir = Folder::open(ctx, parent)?;
-                let found = dir
-                    .find(ctx, name)?
-                    .ok_or_else(|| Error::NotFound { node: u64::from(parent) })?;
+                let found = dir.find(ctx, name)?.ok_or_else(|| Error::NotFound {
+                    node: u64::from(parent),
+                })?;
                 let ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;
                 if ino.mode() & 0xF000 != 0x8000 || ino.links() != 1 {
                     return Err(Error::Unsupported(super::journal::TOO_BIG.into()));
@@ -431,9 +430,9 @@ pub(crate) fn rename(
 ) -> Result<()> {
     s.run(|ctx, _| {
         let mut src = open_folder(ctx, from)?;
-        let item = src
-            .find(ctx, from_name)?
-            .ok_or_else(|| Error::NotFound { node: u64::from(from) })?;
+        let item = src.find(ctx, from_name)?.ok_or_else(|| Error::NotFound {
+            node: u64::from(from),
+        })?;
         let mut ino = WInode::load(ctx.vol, ctx.txn, item.inode)?;
         not_locked(&ino)?;
         let folder = ino.mode() & 0xF000 == 0x4000;
