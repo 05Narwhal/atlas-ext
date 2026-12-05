@@ -444,7 +444,11 @@ pub(crate) fn rename(
         }
         if from == to {
             src.valid_name(ctx, to_name)?;
-            if src.find(ctx, to_name)?.is_some() {
+            // A name that differs only in case (casefold) finds the item itself.
+            if src
+                .find(ctx, to_name)?
+                .is_some_and(|t| t.inode != item.inode)
+            {
                 return Err(Error::AlreadyExists {
                     name: String::from_utf8_lossy(to_name).into_owned(),
                 });

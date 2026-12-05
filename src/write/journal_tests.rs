@@ -335,14 +335,30 @@ fn move_into(name: &'static str, folder: &'static str) -> Step {
 /// The operations of `ops.rs` as steps: each is one journal transaction.
 fn o_dir(name: &'static str) -> Step {
     Box::new(move |s: &mut Session| {
-        let meta = ops::Meta { mode: 0o755, uid: 7, gid: 8 };
-        ops::make_dir(s, ROOT, name.as_bytes(), &ops::Dates::default(), meta, now()).map(|_| ())
+        let meta = ops::Meta {
+            mode: 0o755,
+            uid: 7,
+            gid: 8,
+        };
+        ops::make_dir(
+            s,
+            ROOT,
+            name.as_bytes(),
+            &ops::Dates::default(),
+            meta,
+            now(),
+        )
+        .map(|_| ())
     })
 }
 
 fn o_empty_file(name: &'static str) -> Step {
     Box::new(move |s: &mut Session| {
-        let meta = ops::Meta { mode: 0o640, uid: 7, gid: 8 };
+        let meta = ops::Meta {
+            mode: 0o640,
+            uid: 7,
+            gid: 8,
+        };
         ops::make_file(
             s,
             ROOT,

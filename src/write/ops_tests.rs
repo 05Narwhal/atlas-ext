@@ -6,7 +6,7 @@
 //! check, and the identity moving.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -271,4 +271,87 @@ fn a_name_that_cannot_be_stored_is_refused_before_anything_is_written() {
         "the top folder stays"
     );
     assert_eq!(target.snapshot(), before, "nothing was written");
+}
+
+#[test]
+fn a_cancelled_create_leaves_no_name_and_a_clean_volume() {
+    for name in ["j1", "j4k", "p2"] {
+        let (_t, fs) = bed(name);
+        let w = fs.writer().expect("writer");
+        let data = pattern(300_000, 3);
+        let mut calls = 0;
+        let result = w.create_file(
+            fs.root(),
+            "half",
+            &mut Cursor::new(data.clone()),
+            data.len() as u64,
+            &NewTimes::default(),
+            &mut |_| {
+                calls += 1;
+                if calls > 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{name}: {result:?}"
+        );
+        assert!(
+            fs.lookup(fs.root(), "half").expect("lookup").is_none(),
+            "{name}"
+        );
+        judged(&fs, "cancelled create");
+        // The name is free again, and so is the space.
+        put(&fs, fs.root(), "half", &data);
+        judged(&fs, "created after a cancel");
+    }
+}
+
+#[test]
+fn a_source_that_fails_part_way_leaves_no_name_either() {
+    struct Failing(usize);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("the stick went away"));
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(7);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    let (_t, fs) = bed("j4k");
+    let w = fs.writer().expect("writer");
+    let result = w.create_file(
+        fs.root(),
+        "stick",
+        &mut Failing(50_000),
+        120_000,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    );
+    assert!(result.is_err());
+    assert!(fs.lookup(fs.root(), "stick").expect("lookup").is_none());
+    judged(&fs, "failed source");
+}
+
+#[test]
+fn a_case_only_rename_works_on_a_casefold_folder() {
+    let (_t, fs) = bed("cf");
+    let w = fs.writer().expect("writer");
+    // The fixture's root is casefold.
+    let node = put(&fs, fs.root(), "Foo", b"x");
+    w.rename(node, fs.root(), "foo").expect("case-only rename");
+    assert!(fs.lookup(fs.root(), "foo").expect("lookup").is_some());
+    let shown = state(&fs);
+    assert!(
+        shown.contains_key("/foo") && !shown.contains_key("/Foo"),
+        "{:?}",
+        shown.keys()
+    );
+    judged(&fs, "case-only rename");
 }
