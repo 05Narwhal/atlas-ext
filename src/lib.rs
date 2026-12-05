@@ -91,7 +91,10 @@ mod sb;
 pub mod write;
 #[cfg(not(any(test, feature = "test-util")))]
 mod write;
+mod mount_write;
 mod xattr;
+
+pub use mount_write::{ExtWrite, WriteOptions, mount_writable, write_check};
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]

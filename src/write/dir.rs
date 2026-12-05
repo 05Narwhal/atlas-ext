@@ -343,7 +343,19 @@ impl Folder {
 
     // Names.
 
-    fn valid_name(&self, ctx: &Ctx<'_>, name: &[u8]) -> Result<()> {
+    /// Refuses a name that cannot be added: unusable, or already there (in
+    /// the folder's own comparison, which folds case on a casefold folder).
+    pub fn check_vacant(&self, ctx: &Ctx<'_>, name: &[u8]) -> Result<()> {
+        self.valid_name(ctx, name)?;
+        if self.locate(ctx, name)?.is_some() {
+            return Err(Error::AlreadyExists {
+                name: String::from_utf8_lossy(name).into_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn valid_name(&self, ctx: &Ctx<'_>, name: &[u8]) -> Result<()> {
         let reason = if name.is_empty() {
             "an empty name"
         } else if name.len() > 255 {

@@ -11,16 +11,18 @@
 pub(crate) mod alloc;
 mod blockmap;
 mod desc;
-mod dir;
+pub(crate) mod dir;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod dir_probe;
 mod extent;
 mod file;
 mod ibody;
-mod inode;
+pub(crate) mod inode;
 mod journal;
 mod layout;
+pub(crate) mod check;
+pub(crate) mod ops;
 pub(crate) mod session;
 pub(crate) mod txn;
 mod verify;
@@ -31,6 +33,8 @@ mod dir_tests;
 mod file_tests;
 #[cfg(test)]
 mod journal_tests;
+#[cfg(test)]
+mod ops_tests;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod probe;
@@ -60,7 +64,7 @@ pub(crate) fn refusal(sb: &Superblock) -> Option<&'static str> {
 
 /// As [`refusal`]; with `recovering` the journal flag is not a reason (the
 /// journal is about to be applied).
-pub(super) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static str> {
+pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static str> {
     if sb.ro_compat & !ro_compat::KNOWN != 0 {
         Some("features this program does not know how to keep right")
     } else if sb.has_ro(ro_compat::READONLY) {

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The operations through the public writable mount, against a model of what
+//! the volume must list: every step is followed by the reader's view, our own
+//! check, and the identity moving.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, NewTimes, NodeId, NodeKind, SetTimes, Stream, Timestamp,
+};
+use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+
+use crate::test_image::{fixture, pattern};
+use crate::{ExtWrite, WriteOptions, mount_writable};
+
+fn bed(name: &str) -> (Arc<MemTarget>, ExtWrite) {
+    let target = Arc::new(MemTarget::new(fixture(name)));
+    let fs = mount_writable(
+        Arc::clone(&target) as Arc<dyn BlockTarget>,
+        WriteOptions::default(),
+    )
+    .expect("mount for writing");
+    (target, fs)
+}
+
+/// Every path under `dir` with its bytes (`None` for a folder).
+fn walk(fs: &ExtWrite, dir: NodeId, prefix: &str, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+    let mut stream = fs.read_dir(dir).expect("read_dir");
+    let mut items = Vec::new();
+    loop {
+        let mut batch = DirBatch::new();
+        let more = stream.next_batch(&mut batch, 64).expect("batch");
+        for e in batch.iter() {
+            items.push((e.node, e.name.to_owned(), e.kind));
+        }
+        if more == DirProgress::Done {
+            break;
+        }
+    }
+    for (node, name, kind) in items {
+        let path = format!("{prefix}/{name}");
+        match kind {
+            NodeKind::Directory => {
+                out.insert(path.clone(), None);
+                walk(fs, node, &path, out);
+            }
+            NodeKind::File => {
+                let size = fs.metadata(node).expect("metadata").size.unwrap_or(0);
+                let mut buf = vec![0u8; usize::try_from(size).expect("size")];
+                if size > 0 {
+                    let src = fs.open(node, Stream::Data).expect("open");
+                    src.read_at(0, &mut buf).expect("read");
+                }
+                out.insert(path, Some(buf));
+            }
+            _ => {
+                out.insert(path, Some(Vec::new()));
+            }
+        }
+    }
+}
+
+fn state(fs: &ExtWrite) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    walk(fs, fs.root(), "", &mut out);
+    out
+}
+
+fn judged(fs: &ExtWrite, step: &str) {
+    let report = fs.writer().expect("writer").check().expect("check");
+    assert!(report.problems.is_empty(), "{step}: {:?}", report.problems);
+}
+
+fn put(fs: &ExtWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
+    let w = fs.writer().expect("writer");
+    w.create_file(
+        parent,
+        name,
+        &mut Cursor::new(data.to_vec()),
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .expect("create_file")
+}
+
+fn run_volume(name: &str) {
+    let (_target, fs) = bed(name);
+    let w = fs.writer().expect("writer");
+    let root = fs.root();
+    let mut model = state(&fs);
+    let before = fs.identity().expect("identity");
+    let sizes = [0usize, 1, 60, 61, 1023, 1024, 4097, 70_000, 400_000];
+    let top = w.create_dir(root, "ops", &NewTimes::default()).expect("dir");
+    model.insert("/ops".into(), None);
+    judged(&fs, "folder");
+    for (i, &n) in sizes.iter().enumerate() {
+        let data = pattern(n, u8::try_from(i).expect("small"));
+        put(&fs, top, &format!("f{i}"), &data);
+        model.insert(format!("/ops/f{i}"), Some(data));
+        assert_eq!(state(&fs), model, "{name}: create {n}");
+        judged(&fs, &format!("create {n}"));
+    }
+    assert_ne!(fs.identity().expect("identity"), before, "identity moves");
+    // Overwrite: grow, then shrink.
+    let node = fs.lookup(top, "f3").expect("lookup").expect("there");
+    for (n, seed) in [(9000usize, 40u8), (10, 41)] {
+        let data = pattern(n, seed);
+        w.overwrite(
+            node,
+            &mut Cursor::new(data.clone()),
+            n as u64,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .expect("overwrite");
+        model.insert("/ops/f3".into(), Some(data));
+        assert_eq!(state(&fs), model, "{name}: overwrite {n}");
+        judged(&fs, "overwrite");
+    }
+    // Rename in place, and move into a new folder.
+    let sub = w.create_dir(top, "sub", &NewTimes::default()).expect("sub");
+    model.insert("/ops/sub".into(), None);
+    let f1 = fs.lookup(top, "f1").expect("lookup").expect("there");
+    w.rename(f1, top, "renamed").expect("rename");
+    let moved = model.remove("/ops/f1").expect("model");
+    model.insert("/ops/renamed".into(), moved);
+    w.rename(f1, sub, "moved").expect("move");
+    let moved = model.remove("/ops/renamed").expect("model");
+    model.insert("/ops/sub/moved".into(), moved);
+    assert_eq!(state(&fs), model, "{name}: rename and move");
+    judged(&fs, "rename and move");
+    // A folder moves with its content, and cannot move into itself.
+    let inner = w.create_dir(sub, "inner", &NewTimes::default()).expect("inner");
+    model.insert("/ops/sub/inner".into(), None);
+    let err = w.rename(top, inner, "loop").expect_err("into itself");
+    assert!(matches!(err, Error::InvalidName { .. }), "{err:?}");
+    w.rename(sub, root, "sub2").expect("move folder");
+    for k in ["", "/moved", "/inner"] {
+        if let Some(v) = model.remove(&format!("/ops/sub{k}")) {
+            model.insert(format!("/sub2{k}"), v);
+        }
+    }
+    assert_eq!(state(&fs), model, "{name}: folder move");
+    judged(&fs, "folder move");
+    // Taken names are refused and cost nothing.
+    assert!(matches!(
+        w.create_dir(top, "f0", &NewTimes::default()),
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(w.check_name(top, "f0").is_err());
+    assert!(w.check_name(top, "new").is_ok());
+    // Mode, owner and dates.
+    let f2 = fs.lookup(top, "f2").expect("lookup").expect("there");
+    w.set_mode(f2, 0o600).expect("mode");
+    w.set_owner(f2, 1234, 5678).expect("owner");
+    let t = Timestamp::from_unix(1_600_000_000, 0);
+    w.set_times(f2, &SetTimes { modified: Some(t), ..SetTimes::default() })
+        .expect("times");
+    let md = fs.metadata(f2).expect("metadata");
+    let o = md.owner.expect("owner");
+    assert_eq!((o.user, o.group, o.mode & 0o7777), (1234, 5678, 0o600));
+    assert_eq!(md.modified, Some(t));
+    judged(&fs, "metadata");
+    // A folder with content is not removed; empty ones and files are.
+    assert!(matches!(w.remove(top), Err(Error::NotEmpty)));
+    for path in model.keys().cloned().collect::<Vec<_>>().into_iter().rev() {
+        let mut node = root;
+        for part in path.trim_start_matches('/').split('/') {
+            node = fs.lookup(node, part).expect("lookup").expect("there");
+        }
+        if path.starts_with("/ops") || path.starts_with("/sub2") {
+            w.remove(node).unwrap_or_else(|e| panic!("{name}: remove {path}: {e}"));
+            model.remove(&path);
+            assert_eq!(state(&fs), model, "{name}: remove {path}");
+        }
+    }
+    judged(&fs, "removals");
+    w.close().expect("close");
+}
+
+#[test]
+fn operations_on_a_journaled_1k_volume() {
+    run_volume("j1");
+}
+
+#[test]
+fn operations_on_a_journaled_4k_volume() {
+    run_volume("j4k");
+}
+
+#[test]
+fn operations_on_a_volume_without_a_journal() {
+    run_volume("p2");
+}
+
+#[test]
+fn operations_on_a_volume_with_bigalloc_clusters() {
+    run_volume("cluster");
+}

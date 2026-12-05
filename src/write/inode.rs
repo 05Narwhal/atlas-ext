@@ -162,6 +162,19 @@ impl WInode {
         self.put16(0x7A, u16::from_le_bytes([g, h]))
     }
 
+    /// The owning user and group.
+    pub fn owner(&self) -> (u32, u32) {
+        let low = |a: usize, b: usize| {
+            (
+                u32::from(le16(&self.raw, a).unwrap_or(0)),
+                u32::from(le16(&self.raw, b).unwrap_or(0)),
+            )
+        };
+        let (uid_lo, uid_hi) = low(2, 0x78);
+        let (gid_lo, gid_hi) = low(0x18, 0x7A);
+        (uid_lo | (uid_hi << 16), gid_lo | (gid_hi << 16))
+    }
+
     pub fn flags(&self) -> u32 {
         le32(&self.raw, 0x20).unwrap_or(0)
     }
@@ -250,7 +263,7 @@ impl WInode {
 
     /// Writes seconds, and the extra word where the inode has one: two bits of
     /// epoch above 30 bits of nanoseconds.
-    fn set_time(&mut self, at: usize, extra_at: usize, t: Timestamp) -> Result<()> {
+    pub(super) fn set_time(&mut self, at: usize, extra_at: usize, t: Timestamp) -> Result<()> {
         // The format reaches from 1901 to 2446; anything outside is held at its edge.
         let secs = t
             .unix_seconds()
