@@ -18,6 +18,7 @@ use super::dir_probe::{ROOT, add_file, discard, new_folder, now, with};
 use super::file::File;
 use super::inode::WInode;
 use super::journal::{Journal, is_too_big};
+use super::ops;
 use super::session::Session;
 use crate::Volume;
 use crate::test_image::{fixture, pattern};
@@ -331,6 +332,73 @@ fn move_into(name: &'static str, folder: &'static str) -> Step {
     })
 }
 
+/// The operations of `ops.rs` as steps: each is one journal transaction.
+fn o_dir(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let meta = ops::Meta { mode: 0o755, uid: 7, gid: 8 };
+        ops::make_dir(s, ROOT, name.as_bytes(), &ops::Dates::default(), meta, now()).map(|_| ())
+    })
+}
+
+fn o_empty_file(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let meta = ops::Meta { mode: 0o640, uid: 7, gid: 8 };
+        ops::make_file(
+            s,
+            ROOT,
+            name.as_bytes(),
+            0,
+            &mut std::io::empty(),
+            &ops::Dates::default(),
+            meta,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            now(),
+        )
+        .map(|_| ())
+    })
+}
+
+fn o_rename(from: &'static str, to: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        ops::rename(s, ROOT, from.as_bytes(), ROOT, to.as_bytes(), now())
+    })
+}
+
+/// Moves `name` into the folder `into` (of the root), under `name`.
+fn o_move(name: &'static str, into: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let dest = inode_of(s, ROOT, into)?;
+        ops::rename(s, ROOT, name.as_bytes(), dest, name.as_bytes(), now())
+    })
+}
+
+fn o_remove(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| ops::unlink(s, ROOT, name.as_bytes(), now()))
+}
+
+fn o_replace(name: &'static str, len: usize, seed: u8) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        let data = pattern(len, seed);
+        ops::replace_data(
+            s,
+            n,
+            len as u64,
+            &mut std::io::Cursor::new(data),
+            &ops::Dates::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            now(),
+        )
+    })
+}
+
+fn o_change(name: &'static str, what: ops::Change) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        ops::change(s, n, &what, now())
+    })
+}
+
 /// A folder that fills a few blocks: it turns into a hashed one.
 fn many_files(count: usize) -> Step {
     Box::new(move |s: &mut Session| {
@@ -420,6 +488,46 @@ fn operations() -> Vec<Op> {
             vec![make_folder(ROOT, "d"), make_file(ROOT, "f", 900, 11)],
             vec![move_into("f", "d")],
         ),
+        op("ops: create folder", vec![], vec![o_dir("d")]),
+        op("ops: create empty file", vec![], vec![o_empty_file("f")]),
+        op(
+            "ops: rename in place",
+            vec![make_file(ROOT, "old", 700, 20)],
+            vec![o_rename("old", "a-new-name-that-is-quite-a-bit-longer")],
+        ),
+        op(
+            "ops: move a file across folders",
+            vec![make_folder(ROOT, "d"), make_file(ROOT, "f", 900, 21)],
+            vec![o_move("f", "d")],
+        ),
+        op(
+            "ops: move a folder across folders",
+            vec![make_folder(ROOT, "d"), make_folder(ROOT, "e")],
+            vec![o_move("e", "d")],
+        ),
+        op(
+            "ops: remove a file",
+            vec![make_file(ROOT, "f", 5000, 22)],
+            vec![o_remove("f")],
+        ),
+        op(
+            "ops: remove an empty folder",
+            vec![make_folder(ROOT, "d")],
+            vec![o_remove("d")],
+        ),
+        op(
+            "ops: replace data and grow",
+            vec![make_file(ROOT, "f", 1000, 23)],
+            vec![o_replace("f", 6000, 24)],
+        ),
+        op(
+            "ops: mode, owner and dates",
+            vec![make_file(ROOT, "f", 100, 25)],
+            vec![
+                o_change("f", ops::Change::Mode(0o600)),
+                o_change("f", ops::Change::Owner(1000, 1000)),
+            ],
+        ),
         op(
             "a folder that grows an index",
             vec![],
@@ -430,6 +538,8 @@ fn operations() -> Vec<Op> {
         if o.name == "overwrite and grow" {
             // The new bytes are over the old ones before the size changes.
             o.partial = vec![("f", |old, _| pattern(5000, 7)[..old.len()].to_vec())];
+        } else if o.name == "ops: replace data and grow" {
+            o.partial = vec![("f", |old, _| pattern(6000, 24)[..old.len()].to_vec())];
         } else if o.name == "shrink" {
             // The rest of the last block is zeroed before the size changes.
             o.partial = vec![("f", |old, bs| {
