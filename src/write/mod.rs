@@ -23,6 +23,7 @@ pub(crate) mod inode;
 mod journal;
 mod layout;
 pub(crate) mod ops;
+pub(crate) mod orphan;
 pub(crate) mod session;
 pub(crate) mod txn;
 mod verify;
@@ -75,8 +76,10 @@ pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static
         Some("writing a volume with multi-mount protection is not built yet")
     } else if !recovering && sb.has_incompat(incompat::RECOVER) {
         Some("its journal holds changes that are not yet applied")
-    } else if !recovering && (sb.has_ro(ro_compat::ORPHAN_PRESENT) || sb.last_orphan != 0) {
-        Some("it has unfinished deletions")
+    } else if !recovering && sb.has_ro(ro_compat::ORPHAN_PRESENT) {
+        // The list of the superblock is finished when a session opens; the
+        // orphan file is not read for finishing yet.
+        Some("it has unfinished deletions in its orphan file")
     } else if !recovering && sb.state & STATE_ERRORS != 0 {
         Some("it is marked as having errors: check it first")
     } else if !recovering && !sb.has_compat(compat::HAS_JOURNAL) && sb.state & STATE_CLEAN == 0 {

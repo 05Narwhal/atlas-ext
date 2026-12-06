@@ -355,3 +355,133 @@ fn a_case_only_rename_works_on_a_casefold_folder() {
     );
     judged(&fs, "case-only rename");
 }
+
+fn overwrite_with(
+    fs: &ExtWrite,
+    node: NodeId,
+    data: &mut dyn Read,
+    len: u64,
+    progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+) -> Result<(), Error> {
+    fs.writer()
+        .expect("writer")
+        .overwrite(node, data, len, &NewTimes::default(), progress)
+}
+
+#[test]
+fn an_overwrite_that_is_cancelled_or_fails_leaves_the_file_as_it_was() {
+    struct Failing(usize);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("the stick went away"));
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(9);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    for name in ["j1", "j4k", "p2", "cluster", "dinl"] {
+        let Some(fixture_ok) = std::panic::catch_unwind(|| fixture(name)).ok() else {
+            continue;
+        };
+        drop(fixture_ok);
+        let (_t, fs) = bed(name);
+        // Small, medium and big old files; the small one may be kept inline.
+        for (i, old_len) in [30usize, 5_000, 250_000].into_iter().enumerate() {
+            let old = pattern(old_len, 5);
+            let node = put(&fs, fs.root(), &format!("old{i}"), &old);
+            let before = state(&fs);
+            let new = pattern(180_000, 8);
+            let cancelled = overwrite_with(
+                &fs,
+                node,
+                &mut Cursor::new(new.clone()),
+                new.len() as u64,
+                &mut |_| ControlFlow::Break(()),
+            );
+            assert!(
+                matches!(cancelled, Err(Error::Cancelled)),
+                "{name} {old_len}: {cancelled:?}"
+            );
+            assert_eq!(state(&fs), before, "{name} {old_len}: after a cancel");
+            judged(&fs, "cancelled overwrite");
+            let failed = overwrite_with(&fs, node, &mut Failing(50_000), 120_000, &mut |_| {
+                ControlFlow::Continue(())
+            });
+            assert!(failed.is_err(), "{name} {old_len}");
+            assert_eq!(
+                state(&fs),
+                before,
+                "{name} {old_len}: after a failing source"
+            );
+            judged(&fs, "failed overwrite");
+            // And it still works, to a smaller, a bigger and an empty file.
+            for (k, n) in [10usize, 300_000, 0].into_iter().enumerate() {
+                let data = pattern(n, u8::try_from(k).expect("small"));
+                overwrite_with(
+                    &fs,
+                    node,
+                    &mut Cursor::new(data.clone()),
+                    data.len() as u64,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .expect("overwrite");
+                let mut want = before.clone();
+                want.insert(format!("/old{i}"), Some(data));
+                assert_eq!(state(&fs), want, "{name} {old_len} -> {n}");
+                judged(&fs, "overwrite");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unfinished_orphan_is_finished_when_the_volume_is_opened() {
+    use crate::write::orphan;
+    use crate::write::session::Session;
+    for name in ["j1", "j4k"] {
+        let target = Arc::new(MemTarget::new(fixture(name)));
+        let dynamic = || Arc::clone(&target) as Arc<dyn BlockTarget>;
+        let now = Timestamp::from_unix(1_800_000_000, 0);
+        {
+            let mut s = Session::open(dynamic()).expect("open");
+            let tmp = s
+                .run(|ctx, _| orphan::begin(ctx, 2, 77, now))
+                .expect("begin");
+            let data = pattern(150_000, 4);
+            s.write_stream(
+                tmp,
+                0,
+                data.len() as u64,
+                &mut |at, out| {
+                    let at = usize::try_from(at).expect("offset");
+                    out.copy_from_slice(&data[at..at + out.len()]);
+                    Ok(())
+                },
+                now,
+            )
+            .expect("fill");
+            // Dropped without closing: a crash right here.
+        }
+        let mut s = Session::open(dynamic()).expect("reopen finishes the orphan");
+        assert_eq!(
+            s.run(|ctx, _| orphan::head(ctx)).expect("head"),
+            0,
+            "{name}"
+        );
+        s.close().expect("close");
+        let fs = mount_writable(dynamic(), WriteOptions::default()).expect("mount");
+        judged(&fs, "after finishing an orphan");
+        let plain = Arc::new(MemTarget::new(fixture(name)));
+        let reference = mount_writable(plain as Arc<dyn BlockTarget>, WriteOptions::default())
+            .expect("mount reference");
+        assert_eq!(state(&fs), state(&reference), "{name}");
+        assert_eq!(
+            fs.info().free_bytes,
+            reference.info().free_bytes,
+            "{name}: the space came back"
+        );
+    }
+}

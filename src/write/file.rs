@@ -33,6 +33,9 @@ enum Kind {
 pub(crate) struct File {
     pub ino: WInode,
     kind: Kind,
+    /// An inode with no name that the orphan list holds: its data is never
+    /// kept inline.
+    orphan: bool,
 }
 
 /// Forgets cached copies of blocks that are about to hold file data.
@@ -51,10 +54,19 @@ impl File {
         Self::open_kind(ctx, ino, 0x4000)
     }
 
+    /// A regular file that may have no name any more (on the orphan list).
+    pub fn open_unnamed(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        Self::open_inner(ctx, ino, 0x8000, true)
+    }
+
     fn open_kind(ctx: &Ctx<'_>, ino: WInode, kind: u16) -> Result<Self> {
+        Self::open_inner(ctx, ino, kind, false)
+    }
+
+    fn open_inner(ctx: &Ctx<'_>, ino: WInode, kind: u16, unnamed: bool) -> Result<Self> {
         // Anything else keeps something other than a block map in `i_block`.
         let reserved = ino.number < ctx.vol.sb.first_inode && ino.number != 2;
-        if ino.mode() & 0xF000 != kind || reserved || ino.links() == 0 {
+        if ino.mode() & 0xF000 != kind || reserved || (ino.links() == 0 && !unnamed) {
             return Err(Error::Unsupported(
                 "not a file or folder this can change".into(),
             ));
@@ -73,7 +85,8 @@ impl File {
         if ino.is(flags::ENCRYPT) {
             return Err(Error::Unsupported("an encrypted file".into()));
         }
-        Ok(Self { ino, kind })
+        let orphan = unnamed && ino.links() == 0;
+        Ok(Self { ino, kind, orphan })
     }
 
     /// A new empty regular file in a freshly built inode.
@@ -85,7 +98,43 @@ impl File {
         } else {
             Kind::Pointers(PointerMap::new())
         };
-        Ok(Self { ino, kind })
+        Ok(Self {
+            ino,
+            kind,
+            orphan: false,
+        })
+    }
+
+    /// Swaps what two files hold: their block maps, sizes and block counts.
+    /// An inline file must have left its inline form first
+    /// ([`Self::drop_inline`]). Both are then to be finished.
+    pub fn swap_data(ctx: &Ctx<'_>, a: &mut Self, b: &mut Self) -> Result<()> {
+        if matches!(a.kind, Kind::Inline) || matches!(b.kind, Kind::Inline) {
+            return Err(other("swapping an inline file"));
+        }
+        let (blocks_a, blocks_b) = (a.ino.block().to_vec(), b.ino.block().to_vec());
+        a.ino.block_mut()?.copy_from_slice(&blocks_b);
+        b.ino.block_mut()?.copy_from_slice(&blocks_a);
+        let (fa, fb) = (a.ino.flags(), b.ino.flags());
+        let ext = flags::EXTENTS;
+        a.ino.set_flags((fa & !ext) | (fb & ext))?;
+        b.ino.set_flags((fb & !ext) | (fa & ext))?;
+        std::mem::swap(&mut a.kind, &mut b.kind);
+        let (sa, sb) = (a.ino.size(), b.ino.size());
+        a.ino.set_size(sb)?;
+        b.ino.set_size(sa)?;
+        let (ka, kb) = (a.ino.sectors(), b.ino.sectors());
+        a.ino.set_sectors(ctx.vol, kb)?;
+        b.ino.set_sectors(ctx.vol, ka)?;
+        a.rehome_map();
+        b.rehome_map();
+        Ok(())
+    }
+
+    fn rehome_map(&mut self) {
+        if let Kind::Extents(m) = &mut self.kind {
+            m.rehome();
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -406,6 +455,7 @@ impl File {
         let inline_ok = ctx.vol.sb.has_incompat(incompat::INLINE_DATA);
         // A new empty file takes its first write inline when it fits.
         if inline_ok
+            && !self.orphan
             && matches!(self.kind, Kind::Extents(_))
             && old == 0
             && !self.has_blocks()

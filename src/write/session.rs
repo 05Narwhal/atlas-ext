@@ -114,14 +114,19 @@ impl Session {
         } else {
             None
         };
-        Ok(Self {
+        let mut session = Self {
             vol,
             alloc,
             target,
             journal,
             in_use: false,
             failed: false,
-        })
+        };
+        if session.vol.sb.last_orphan != 0 {
+            let now = Timestamp::from_system_time(std::time::SystemTime::now());
+            super::orphan::finish_all(&mut session, now)?;
+        }
+        Ok(session)
     }
 
     /// Applies the committed transactions of the volume's journal and clears
@@ -275,7 +280,7 @@ impl Session {
                 .checked_add(at)
                 .ok_or_else(|| invalid("file offset", offset))?;
             let done = self.run(|ctx, target| {
-                let mut file = File::open(ctx, WInode::load(ctx.vol, ctx.txn, ino)?)?;
+                let mut file = File::open_unnamed(ctx, WInode::load(ctx.vol, ctx.txn, ino)?)?;
                 file.write_at(ctx, target, here, &buf, now)?;
                 file.finish(ctx).map(|_| ())
             });

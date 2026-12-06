@@ -8,7 +8,8 @@
 //!
 //! * a new file is made empty and named first, then filled; a failure or a
 //!   cancel removes it again, a cut leaves it as long as it got;
-//! * new data replaces old in place, the file is cut to the new length last;
+//! * new data goes into a nameless inode on the orphan list, then one
+//!   transaction swaps it with the file's own data (`orphan.rs`);
 //! * a big file is removed by cutting it down in steps that fit the journal,
 //!   then taking its name and freeing the inode in the last step.
 
@@ -24,6 +25,7 @@ use super::dir::{FT_DIR, Folder, NewFolder, Target};
 use super::file::File;
 use super::inode::WInode;
 use super::journal::is_too_big;
+use super::orphan;
 use super::session::Session;
 use crate::bytes::to_usize;
 use crate::inode::flags;
@@ -263,6 +265,11 @@ pub(crate) fn make_file(
 }
 
 /// Replaces the data of file `number` with `len` bytes from `data`.
+///
+/// The new bytes go into a nameless inode on the orphan list; one transaction
+/// then swaps the two block maps and the inode that now holds the old data is
+/// freed. A cancel, a failing source or a cut before the swap leaves the file
+/// as it was (a cut leaves the nameless inode for the next open to finish).
 pub(crate) fn replace_data(
     s: &mut Session,
     number: u32,
@@ -278,7 +285,8 @@ pub(crate) fn replace_data(
         File::open(ctx, ino).map(|_| ())
     })?;
     let mtime = dates.modified.unwrap_or(now);
-    if len > 0 {
+    let tmp = s.run(|ctx, _| orphan::begin(ctx, number, generation(now, number), now))?;
+    let filled = if len > 0 {
         let mut feed = Feed {
             from: data,
             held: Vec::new(),
@@ -286,21 +294,42 @@ pub(crate) fn replace_data(
             len,
             progress,
         };
-        s.write_stream(number, 0, len, &mut |at, out| feed.fill(at, out), mtime)?;
-    }
-    s.run(|ctx, target| {
-        let mut file = File::open(ctx, WInode::load(ctx.vol, ctx.txn, number)?)?;
-        if file.size() != len {
-            file.truncate(ctx, target, len, mtime)?;
+        s.write_stream(tmp, 0, len, &mut |at, out| feed.fill(at, out), mtime)
+    } else {
+        Ok(())
+    };
+    let swapped = filled.and_then(|()| {
+        s.run(|ctx, _| {
+            let ino = WInode::load(ctx.vol, ctx.txn, number)?;
+            not_locked(&ino)?;
+            let inline = ino.is(flags::INLINE_DATA);
+            let mut file = File::open(ctx, ino)?;
+            let mut fresh = File::open_unnamed(ctx, WInode::load(ctx.vol, ctx.txn, tmp)?)?;
+            if inline {
+                file.drop_inline(ctx)?;
+            }
+            File::swap_data(ctx, &mut file, &mut fresh)?;
+            file.ino.set_time(MTIME.0, MTIME.1, mtime)?;
+            file.ino.set_time(CTIME.0, CTIME.1, mtime)?;
+            stamp(&mut file.ino, dates)?;
+            file.finish(ctx)?;
+            fresh.finish(ctx).map(|_| ())
+        })
+    });
+    match swapped {
+        // The inode holding the old data goes.
+        Ok(()) => orphan::release(s, tmp, now),
+        Err(e) => {
+            // The file is as it was; if the nameless inode cannot go now,
+            // the next open finishes it, and the first error is the one to show.
+            let _ = orphan::release(s, tmp, now);
+            Err(e)
         }
-        let mut ino = file.finish(ctx)?;
-        stamp(&mut ino, dates)?;
-        ino.store(ctx.vol, ctx.txn)
-    })
+    }
 }
 
 /// Cuts file `number` down to nothing in steps the journal takes.
-fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()> {
+pub(super) fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()> {
     let bs = s.vol.block_len();
     let size_of =
         |s: &mut Session| s.run(|ctx, _| Ok(WInode::load(ctx.vol, ctx.txn, number)?.size()));
@@ -308,7 +337,7 @@ fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()> {
     let mut to = 0u64;
     while cur > 0 {
         let cut = s.run(|ctx, target| {
-            let mut file = File::open(ctx, WInode::load(ctx.vol, ctx.txn, number)?)?;
+            let mut file = File::open_unnamed(ctx, WInode::load(ctx.vol, ctx.txn, number)?)?;
             file.truncate(ctx, target, to, now)?;
             file.finish(ctx).map(|_| ())
         });

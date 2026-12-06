@@ -289,6 +289,15 @@ impl WInode {
         self.put32(0x14, secs.max(1))
     }
 
+    /// The deletion time; on the orphan list, the next inode on it.
+    pub fn dtime(&self) -> Result<u32> {
+        le32(&self.raw, 0x14)
+    }
+
+    pub fn set_dtime(&mut self, v: u32) -> Result<()> {
+        self.put32(0x14, v)
+    }
+
     /// The change counter: increased on every store of a changed inode.
     pub fn bump_version(&mut self) -> Result<()> {
         let next = le32(&self.raw, 0x24)?.wrapping_add(1);

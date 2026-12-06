@@ -118,6 +118,13 @@ impl ExtentMap {
         }
     }
 
+    /// The map is about to belong to another inode: its nodes are written again
+    /// (their checksums name the owner) and nothing was taken or given back.
+    pub fn rehome(&mut self) {
+        self.dirty = true;
+        self.delta = 0;
+    }
+
     pub fn load(ctx: &Ctx<'_>, ino: &WInode) -> Result<Self> {
         let vol = ctx.vol;
         let (depth, root) = parse_node(ctx, ino.block(), ino.seed(), true)?;
