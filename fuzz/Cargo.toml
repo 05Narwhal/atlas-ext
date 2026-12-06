@@ -53,3 +53,8 @@ path = "fuzz_targets/journal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ext_write"
+path = "fuzz_targets/ext_write.rs"
+test = false

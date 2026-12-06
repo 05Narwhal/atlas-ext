@@ -44,7 +44,7 @@ pub(crate) fn head(ctx: &Ctx<'_>) -> Result<u32> {
     })
 }
 
-fn set_head(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
+pub(crate) fn set_head(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
     let at = at_in_block(ctx)?;
     let block = ctx.vol.sb.superblock_block();
     ctx.txn.mark_allocation(block);
@@ -128,15 +128,44 @@ pub(crate) fn release(s: &mut Session, number: u32, now: Timestamp) -> Result<()
     }
 }
 
+/// The list of the superblock, read and judged before anything is written:
+/// every entry is a used inode of the user range, a regular file with no
+/// links, and none is named twice. Hostile bytes end here, as a refusal.
+pub(crate) fn checked_list(ctx: &Ctx<'_>) -> Result<Vec<u32>> {
+    let sb = &ctx.vol.sb;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut cur = head(ctx)?;
+    while cur != 0 {
+        if out.len() >= MAX_CHAIN || !seen.insert(cur) {
+            return Err(invalid("orphan list loops", u64::from(cur)));
+        }
+        if cur < sb.first_inode || cur > sb.inodes {
+            return Err(invalid("orphan inode number", u64::from(cur)));
+        }
+        if !ctx.alloc.inode_in_use(ctx.vol, ctx.txn, cur)? {
+            return Err(invalid(
+                "orphan inode the bitmap calls free",
+                u64::from(cur),
+            ));
+        }
+        let ino = WInode::load(ctx.vol, ctx.txn, cur)?;
+        if ino.links() != 0 || ino.mode() & 0xF000 != 0x8000 {
+            return Err(Error::Unsupported(
+                "an unfinished truncation or folder on the orphan list: check the volume".into(),
+            ));
+        }
+        out.push(cur);
+        cur = ino.dtime()?;
+    }
+    Ok(out)
+}
+
 /// Finishes everything on the list of the superblock. A volume whose list
 /// holds something this does not know how to finish is left as it is.
 pub(crate) fn finish_all(s: &mut Session, now: Timestamp) -> Result<()> {
-    for _ in 0..MAX_CHAIN {
-        let first = s.run(|ctx, _| head(ctx))?;
-        if first == 0 {
-            return Ok(());
-        }
-        release(s, first, now)?;
+    for number in s.run(|ctx, _| checked_list(ctx))? {
+        release(s, number, now)?;
     }
-    Err(invalid("orphan list", 0))
+    Ok(())
 }

@@ -662,6 +662,25 @@ impl Allocator {
         Err(full(1, self.totals(txn).1, "no free inodes"))
     }
 
+    /// Whether the inode bitmap, as `txn` sees it, calls inode `number` used.
+    pub fn inode_in_use(&self, vol: &Volume, txn: &Txn, number: u32) -> Result<bool> {
+        let sb = &vol.sb;
+        if number == 0 || number > sb.inodes {
+            return Err(invalid("inode number", u64::from(number)));
+        }
+        let index = number.saturating_sub(1);
+        let per = sb.inodes_per_group.max(1);
+        let g = u64::from(index.checked_div(per).unwrap_or(0));
+        let slot = to_usize(u64::from(index.checked_rem(per).unwrap_or(0)))?;
+        let desc = Desc::load(vol, txn, g)?;
+        let map = self.inode_bitmap(vol, txn, &desc)?;
+        let byte = map
+            .get(slot / 8)
+            .copied()
+            .ok_or_else(|| other("inode bitmap"))?;
+        Ok(byte >> (slot % 8) & 1 == 1)
+    }
+
     /// Frees an inode. The caller marks the inode itself deleted.
     pub fn free_inode(&self, vol: &Volume, txn: &mut Txn, number: u32, folder: bool) -> Result<()> {
         let sb = &vol.sb;

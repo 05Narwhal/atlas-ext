@@ -498,3 +498,112 @@ pub fn fuzz_session(data: &[u8]) {
     let _ = s.alloc.check_allocation(&s.vol);
     let _ = s.close();
 }
+
+/// What the `ext_write` fuzz target runs: the bytes are a volume, opened for
+/// writing (journal replay and the orphan list finished on the way), then the
+/// last bytes script the operations of a file explorer on its top folder:
+/// create, replace (some cancelled half way), remove, rename, folder, mode.
+/// Nothing may panic or loop, and what is written must stay checkable.
+pub fn fuzz_ops(data: &[u8]) {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::ops::ControlFlow;
+
+    use atlas_fs_core::fs::Timestamp;
+
+    use super::ops::{self, Change, Dates, Meta};
+    use super::session::Session;
+
+    let target = Arc::new(MemTarget::new(data.to_vec()));
+    let Ok(mut s) = Session::open(target) else {
+        return;
+    };
+    let script = data
+        .get(data.len().saturating_sub(64)..)
+        .unwrap_or_default();
+    let mut names: BTreeMap<u8, u32> = BTreeMap::new();
+    let meta = Meta {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    for (i, step) in script.as_chunks::<4>().0.iter().enumerate() {
+        let &[op, a, b, c] = step;
+        let now = Timestamp::from_unix(1_800_000_000, u32::try_from(i).unwrap_or(0));
+        let name = format!("f{}", a % 16);
+        let len = u64::from(b) * 211;
+        let mut cancel_at = if c % 5 == 0 { u64::from(c) } else { u64::MAX };
+        let mut progress = |done: u64| {
+            if done >= cancel_at {
+                cancel_at = u64::MAX;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut bytes = Cursor::new(vec![op | 1; usize::try_from(len).unwrap_or(0)]);
+        let done = match op % 6 {
+            0 => ops::make_file(
+                &mut s,
+                ops::ROOT,
+                name.as_bytes(),
+                len,
+                &mut bytes,
+                &Dates::default(),
+                meta,
+                &mut progress,
+                now,
+            )
+            .map(|n| {
+                names.insert(a % 16, n);
+            }),
+            1 => match names.get(&(a % 16)) {
+                Some(&n) => ops::replace_data(
+                    &mut s,
+                    n,
+                    len,
+                    &mut bytes,
+                    &Dates::default(),
+                    &mut progress,
+                    now,
+                ),
+                None => Ok(()),
+            },
+            2 => ops::unlink(&mut s, ops::ROOT, name.as_bytes(), now).map(|()| {
+                names.remove(&(a % 16));
+            }),
+            3 => {
+                let to = format!("f{}", b % 16);
+                ops::rename(
+                    &mut s,
+                    ops::ROOT,
+                    name.as_bytes(),
+                    ops::ROOT,
+                    to.as_bytes(),
+                    now,
+                )
+                .map(|()| {
+                    if let Some(n) = names.remove(&(a % 16)) {
+                        names.insert(b % 16, n);
+                    }
+                })
+            }
+            4 => ops::make_dir(
+                &mut s,
+                ops::ROOT,
+                format!("d{}", a % 8).as_bytes(),
+                &Dates::default(),
+                meta,
+                now,
+            )
+            .map(|_| ()),
+            _ => match names.get(&(a % 16)) {
+                Some(&n) => ops::change(&mut s, n, &Change::Mode(u16::from(b) * 7), now),
+                None => Ok(()),
+            },
+        };
+        let _ = done;
+    }
+    let _ = s.alloc.check_allocation(&s.vol);
+    let _ = s.close();
+}

@@ -289,6 +289,11 @@ impl WInode {
         self.put32(0x14, secs.max(1))
     }
 
+    /// Whether the inode names an external attribute block (`i_file_acl`).
+    pub fn has_acl_block(&self) -> bool {
+        le32(&self.raw, 0x68).unwrap_or(0) != 0 || le16(&self.raw, 0x76).unwrap_or(0) != 0
+    }
+
     /// The deletion time; on the orphan list, the next inode on it.
     pub fn dtime(&self) -> Result<u32> {
         le32(&self.raw, 0x14)

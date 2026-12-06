@@ -566,6 +566,32 @@ impl Ext {
         self.replayed
     }
 
+    /// Whether the list of the superblock holds only what a writer can finish:
+    /// no loop, user-range regular files without links.
+    pub(crate) fn orphan_list_finishable(&self) -> Result<()> {
+        let vol = &self.inner.vol;
+        let mut seen = std::collections::HashSet::new();
+        let mut next = vol.sb.last_orphan;
+        while next != 0 {
+            if seen.len() >= MAX_ORPHANS || !seen.insert(next) {
+                return Err(limit("orphan list", MAX_ORPHANS as u64));
+            }
+            if next < vol.sb.first_inode || next > vol.sb.inodes {
+                return Err(invalid("orphan inode number", u64::from(next)));
+            }
+            let inode = vol.inode(next)?;
+            if inode.links != 0 || inode.mode & 0xF000 != 0x8000 {
+                return Err(Error::Unsupported(
+                    "an unfinished truncation or folder on the orphan list: check the volume"
+                        .into(),
+                ));
+            }
+            let (data, offset) = vol.inode_at(next)?;
+            next = le32(&data, offset.saturating_add(0x14))?;
+        }
+        Ok(())
+    }
+
     /// Inodes on the orphan list of the superblock and in the orphan file:
     /// unlinked or half-truncated files a clean mount would finish.
     pub fn orphans(&self) -> Result<Vec<u64>> {

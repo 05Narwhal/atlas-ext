@@ -382,17 +382,24 @@ fn an_overwrite_that_is_cancelled_or_fails_leaves_the_file_as_it_was() {
             Ok(n)
         }
     }
-    for name in ["j1", "j4k", "p2", "cluster", "dinl"] {
-        let Some(fixture_ok) = std::panic::catch_unwind(|| fixture(name)).ok() else {
-            continue;
-        };
-        drop(fixture_ok);
-        let (_t, fs) = bed(name);
+    let mut inline_seen = false;
+    for name in ["j1", "j4k", "p2", "cluster", "inl", "ind"] {
+        let (t, fs) = bed(name);
         // Small, medium and big old files; the small one may be kept inline.
         for (i, old_len) in [30usize, 5_000, 250_000].into_iter().enumerate() {
             let old = pattern(old_len, 5);
             let node = put(&fs, fs.root(), &format!("old{i}"), &old);
             let before = state(&fs);
+            let source = Arc::clone(&t) as Arc<dyn atlas_fs_core::io::block::BlockSource>;
+            if let Ok(reader) = crate::mount(source)
+                && reader
+                    .inner
+                    .vol
+                    .inode(u32::try_from(node.0).expect("number"))
+                    .is_ok_and(|ino| ino.flags & crate::inode::flags::INLINE_DATA != 0)
+            {
+                inline_seen = true;
+            }
             let new = pattern(180_000, 8);
             let cancelled = overwrite_with(
                 &fs,
@@ -435,6 +442,10 @@ fn an_overwrite_that_is_cancelled_or_fails_leaves_the_file_as_it_was() {
             }
         }
     }
+    assert!(
+        inline_seen,
+        "no old file was inline: the swap of an inline file is not covered"
+    );
 }
 
 #[test]
@@ -482,6 +493,69 @@ fn an_unfinished_orphan_is_finished_when_the_volume_is_opened() {
             fs.info().free_bytes,
             reference.info().free_bytes,
             "{name}: the space came back"
+        );
+    }
+}
+
+#[test]
+fn a_hostile_orphan_list_is_refused_before_anything_is_written() {
+    use crate::write::orphan;
+    use crate::write::session::Session;
+    use atlas_fs_core::io::block::BlockSource;
+    type Edit = fn(&mut crate::write::Ctx<'_>, u32, u32) -> atlas_fs_core::error::Result<()>;
+    let cases: [(&str, Edit); 7] = [
+        ("a loop", |ctx, t, _| {
+            let mut ino = crate::write::inode::WInode::load(ctx.vol, ctx.txn, t)?;
+            ino.set_dtime(t)?;
+            ino.store(ctx.vol, ctx.txn)
+        }),
+        ("an inode the bitmap calls free", |ctx, t, _| {
+            let mut ino = crate::write::inode::WInode::load(ctx.vol, ctx.txn, t)?;
+            ino.set_dtime(ctx.vol.sb.inodes)?;
+            ino.store(ctx.vol, ctx.txn)
+        }),
+        ("a number past the volume", |ctx, t, _| {
+            let mut ino = crate::write::inode::WInode::load(ctx.vol, ctx.txn, t)?;
+            ino.set_dtime(0xFFFF_FF00)?;
+            ino.store(ctx.vol, ctx.txn)
+        }),
+        ("the root folder", |ctx, _, _| orphan::set_head(ctx, 2)),
+        ("the journal inode", |ctx, _, _| orphan::set_head(ctx, 8)),
+        ("a file that still has a name", |ctx, _, named| {
+            orphan::set_head(ctx, named)
+        }),
+        ("a number below the first user inode", |ctx, _, _| {
+            orphan::set_head(ctx, 3)
+        }),
+    ];
+    for (what, edit) in cases {
+        let target = Arc::new(MemTarget::new(fixture("j4k")));
+        let dynamic = || Arc::clone(&target) as Arc<dyn BlockTarget>;
+        let named = {
+            let fs = mount_writable(dynamic(), WriteOptions::default()).expect("mount");
+            let node = put(&fs, fs.root(), "named", &pattern(3000, 1));
+            fs.writer().expect("writer").close().expect("close");
+            u32::try_from(node.0).expect("inode number")
+        };
+        let now = Timestamp::from_unix(1_800_000_000, 0);
+        let mut s = Session::open(dynamic()).expect("open");
+        let tmp = s
+            .run(|ctx, _| orphan::begin(ctx, 2, 5, now))
+            .expect("begin");
+        s.run(|ctx, _| edit(ctx, tmp, named)).expect("damage");
+        s.close().expect("close");
+        let snapshot = |t: &MemTarget| {
+            let mut all = vec![0u8; usize::try_from(t.len()).expect("len")];
+            t.read_at(0, &mut all).expect("read");
+            all
+        };
+        let before = snapshot(&target);
+        assert!(Session::open(dynamic()).is_err(), "{what}: opened");
+        assert_eq!(snapshot(&target), before, "{what}: something was written");
+        let source = Arc::clone(&target) as Arc<dyn BlockSource>;
+        assert!(
+            crate::write_check(source).is_err(),
+            "{what}: the preflight passed"
         );
     }
 }

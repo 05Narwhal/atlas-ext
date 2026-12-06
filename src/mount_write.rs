@@ -73,15 +73,21 @@ fn now() -> Timestamp {
 /// Whether the volume in `source` may be written, by reading only: `Ok` when
 /// [`mount_writable`] would open it (a journal that holds changes is applied
 /// by the mount, so it is no reason here). The error says why not.
-pub fn write_check(source: &dyn BlockSource) -> Result<()> {
-    let sb = crate::superblock(source)?;
+pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
+    let sb = crate::superblock(&*source)?;
     let recovering = sb.has_incompat(crate::sb::incompat::RECOVER)
         && sb.has_compat(crate::sb::compat::HAS_JOURNAL)
         && sb.journal_inode != 0;
-    match crate::write::refusal_with(&sb, recovering) {
-        Some(reason) => Err(Error::Unsupported(reason.into())),
-        None => Ok(()),
+    if let Some(reason) = crate::write::refusal_with(&sb, recovering) {
+        return Err(Error::Unsupported(reason.into()));
     }
+    // The list of unfinished deletions is finished by the mount: it must be
+    // something that can be finished (a journal still to replay may change
+    // it, so then the mount judges it).
+    if !recovering && sb.last_orphan != 0 {
+        crate::mount(source)?.orphan_list_finishable()?;
+    }
+    Ok(())
 }
 
 /// Mounts the volume in `target` for writing. A journal that holds committed

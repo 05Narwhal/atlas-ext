@@ -123,9 +123,22 @@ impl File {
         let (sa, sb) = (a.ino.size(), b.ino.size());
         a.ino.set_size(sb)?;
         b.ino.set_size(sa)?;
-        let (ka, kb) = (a.ino.sectors(), b.ino.sectors());
-        a.ino.set_sectors(ctx.vol, kb)?;
-        b.ino.set_sectors(ctx.vol, ka)?;
+        // `i_blocks` counts the external attribute block too, which stays
+        // with its inode.
+        let unit = ctx
+            .vol
+            .sb
+            .cluster_ratio
+            .max(1)
+            .saturating_mul(ctx.vol.block_len() / 512);
+        let held = |f: &Self| if f.ino.has_acl_block() { unit } else { 0 };
+        let (ea_a, ea_b) = (held(a), held(b));
+        let (ka, kb) = (
+            a.ino.sectors().saturating_sub(ea_a),
+            b.ino.sectors().saturating_sub(ea_b),
+        );
+        a.ino.set_sectors(ctx.vol, kb.saturating_add(ea_a))?;
+        b.ino.set_sectors(ctx.vol, ka.saturating_add(ea_b))?;
         a.rehome_map();
         b.rehome_map();
         Ok(())
