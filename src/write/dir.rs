@@ -1289,6 +1289,7 @@ impl Folder {
         let mut ino = WInode::fresh(ctx.vol, number, mode, new.generation, now)?;
         ino.set_links(2)?;
         ino.set_owner(new.uid, new.gid)?;
+        ino.inherit_project(self.inode())?;
         if self.casefolded() {
             let f = ino.flags();
             ino.set_flags(f | flags::CASEFOLD)?;

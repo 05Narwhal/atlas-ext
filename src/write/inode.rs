@@ -5,7 +5,7 @@
 //! every byte this module does not own kept as it was, and its checksum
 //! renewed when it is stored.
 
-use atlas_fs_core::error::Result;
+use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::Timestamp;
 
 use super::desc::Desc;
@@ -160,6 +160,35 @@ impl WInode {
         self.put16(0x78, u16::from_le_bytes([c, d]))?;
         self.put16(0x18, u16::from_le_bytes([e, f]))?;
         self.put16(0x7A, u16::from_le_bytes([g, h]))
+    }
+
+    /// The project id; 0 when the extra fields do not reach it.
+    pub fn projid(&self) -> u32 {
+        if self.has(0xA0) {
+            le32(&self.raw, 0x9C).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// A new inode made in folder `parent`: a folder that hands its project
+    /// on (`PROJINHERIT`) gives every child its project id, and folders the
+    /// flag too (measured: the kernel does so).
+    pub fn inherit_project(&mut self, parent: &Self) -> Result<()> {
+        if !parent.is(flags::PROJINHERIT) {
+            return Ok(());
+        }
+        if !self.has(0xA0) {
+            return Err(Error::Unsupported(
+                "a project folder on a volume whose inodes have no room for a project id".into(),
+            ));
+        }
+        self.put32(0x9C, parent.projid())?;
+        if self.mode() & 0xF000 == 0x4000 {
+            let f = self.flags() | flags::PROJINHERIT;
+            self.set_flags(f)?;
+        }
+        Ok(())
     }
 
     /// The owning user and group.
@@ -388,6 +417,7 @@ impl WInode {
             .get_mut(at..at.saturating_add(len))
             .ok_or_else(|| other("inode table"))?
             .copy_from_slice(&self.raw);
+        txn.touch_inode(self.number);
         Ok(())
     }
 

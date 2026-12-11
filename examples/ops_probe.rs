@@ -193,6 +193,16 @@ fn main() -> Result<(), Error> {
                 let (node, _) = links.remove(&path).ok_or(Error::Cancelled)?;
                 w.remove(node)?;
             }
+            // A new owner from 40 ids, some far apart (new quota leaves and
+            // nodes on a volume with quotas).
+            9 if !files.is_empty() => {
+                let pick = usize::try_from(random.below(files.len() as u64)).unwrap_or(0);
+                let path = files.keys().nth(pick).cloned().unwrap_or_default();
+                let (node, ..) = files[&path];
+                let k = u32::try_from(random.below(40)).unwrap_or(0);
+                let id = if k < 30 { 5000 + k } else { k << 20 };
+                w.set_owner(node, id, id ^ 1)?;
+            }
             _ => {
                 w.set_mode(dir, 0o750)?;
             }

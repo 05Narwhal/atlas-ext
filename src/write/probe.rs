@@ -598,6 +598,11 @@ pub fn fuzz_ops(data: &[u8]) {
             )
             .map(|_| ()),
             5 => match names.get(&(a % 16)) {
+                // Odd: a new owner (new quota ids, far apart); even: a mode.
+                Some(&n) if b % 2 == 1 => {
+                    let id = u32::from(b).rotate_left(u32::from(a % 32));
+                    ops::change(&mut s, n, &Change::Owner(id, id ^ 1), now)
+                }
                 Some(&n) => ops::change(&mut s, n, &Change::Mode(u16::from(b) * 7), now),
                 None => Ok(()),
             },
@@ -624,5 +629,6 @@ pub fn fuzz_ops(data: &[u8]) {
         let _ = done;
     }
     let _ = s.alloc.check_allocation(&s.vol);
+    let _ = s.run(|ctx, _| super::quota::verify(ctx));
     let _ = s.close();
 }

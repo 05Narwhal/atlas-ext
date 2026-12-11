@@ -66,6 +66,19 @@ fn refuse(reason: &'static str) -> Error {
     }
 }
 
+/// A folder that hands its project on keeps its tree in that project: Linux
+/// refuses to move or link an item of another project into it (`EXDEV`;
+/// `mv` copies instead), so this does too.
+fn same_project(dir: &Folder, ino: &WInode) -> Result<()> {
+    let d = dir.inode();
+    if d.is(flags::PROJINHERIT) && d.projid() != ino.projid() {
+        return Err(Error::Unsupported(
+            "an item of another project cannot move into a project folder: copy it instead".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A name the volume can store, as the bytes it keeps.
 pub(crate) fn valid_name(name: &str) -> Result<&[u8]> {
     if name.is_empty() || name == "." || name == ".." {
@@ -237,6 +250,7 @@ pub(crate) fn make_file(
         )?;
         ino.set_links(1)?;
         ino.set_owner(meta.uid, meta.gid)?;
+        ino.inherit_project(dir.inode())?;
         stamp(&mut ino, dates)?;
         File::create(ctx, ino)?.finish(ctx)?;
         dir.insert(
@@ -586,6 +600,7 @@ pub(crate) fn link(
             return Err(refuse("an item can have 65 000 names at most"));
         }
         let mut dir = open_folder(ctx, to)?;
+        same_project(&dir, &ino)?;
         dir.insert(
             ctx,
             name,
@@ -635,6 +650,7 @@ pub(crate) fn make_symlink(
         )?;
         ino.set_links(1)?;
         ino.set_owner(meta.uid, meta.gid)?;
+        ino.inherit_project(dir.inode())?;
         stamp(&mut ino, dates)?;
         let len = to.len() as u64;
         if to.len() < FAST_LINK {
@@ -708,6 +724,7 @@ pub(crate) fn rename(
             src.finish(ctx)?;
         } else {
             let mut dst = open_folder(ctx, to)?;
+            same_project(&dst, &ino)?;
             dst.insert(ctx, to_name, item, now)?;
             src.remove(ctx, from_name, now)?;
             if folder {

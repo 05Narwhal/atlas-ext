@@ -423,6 +423,12 @@ impl Allocator {
         Ok(())
     }
 
+    /// The inode bitmap of group `g` as `txn` sees it.
+    pub(super) fn inode_bitmap_of(&self, vol: &Volume, txn: &Txn, g: u64) -> Result<Vec<u8>> {
+        let desc = Desc::load(vol, txn, g)?;
+        self.inode_bitmap(vol, txn, &desc)
+    }
+
     /// The inode bitmap of a group, checked like the block bitmap.
     pub(super) fn inode_bitmap(&self, vol: &Volume, txn: &Txn, desc: &Desc) -> Result<Vec<u8>> {
         let sb = &vol.sb;
@@ -652,10 +658,12 @@ impl Allocator {
         if let Some(g) = self.preferred(vol, txn, parent, folder)?
             && let Some(number) = self.take_inode(vol, txn, g, folder)?
         {
+            txn.touch_inode(number);
             return Ok(number);
         }
         for g in 0..sb.groups {
             if let Some(number) = self.take_inode(vol, txn, g, folder)? {
+                txn.touch_inode(number);
                 return Ok(number);
             }
         }
@@ -694,6 +702,7 @@ impl Allocator {
         let mut desc = Desc::load(vol, txn, g)?;
         let mut map = self.inode_bitmap(vol, txn, &desc)?;
         bitmap_of(&mut map, u64::from(per))?.mark_free(slot..slot.saturating_add(1))?;
+        txn.touch_inode(number);
         let mut counts = self.counts(txn, g)?;
         counts.free_inodes = counts.free_inodes.saturating_add(1);
         if folder {

@@ -67,15 +67,32 @@ pub(crate) fn set_head(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
     Ok(())
 }
 
-/// A new empty regular file with no name, put on the list. Its data is never
-/// kept inline.
+/// A new empty regular file with no name, put on the list when the volume
+/// has a journal. Its data is never kept inline.
+///
+/// Without a journal the list buys nothing (a cut leaves a volume this
+/// program refuses until `e2fsck -fy` has run, and that frees a nameless
+/// inode with no links anyway) and costs a repair: measured on a volume with
+/// quotas, a cut that leaves a bitmap and its checksum apart while an inode
+/// is listed makes `e2fsck -fy` stop before it starts ("Error initializing
+/// quota context"), as `tune2fs -O ^quota` does; with nothing listed it
+/// repairs the same cut.
 pub(crate) fn begin(ctx: &mut Ctx<'_>, near: u32, generation: u32, now: Timestamp) -> Result<u32> {
     let number = ctx.alloc.alloc_inode(ctx.vol, ctx.txn, near, false)?;
     let mut ino = WInode::fresh(ctx.vol, number, 0o100_600, generation, now)?;
-    ino.set_dtime(head(ctx)?)?;
+    let listed = journaled(ctx);
+    if listed {
+        ino.set_dtime(head(ctx)?)?;
+    }
     File::create(ctx, ino)?.finish(ctx)?;
-    set_head(ctx, number)?;
+    if listed {
+        set_head(ctx, number)?;
+    }
     Ok(number)
+}
+
+fn journaled(ctx: &Ctx<'_>) -> bool {
+    ctx.vol.sb.has_compat(crate::sb::compat::HAS_JOURNAL)
 }
 
 /// Puts `ino`, whose last name is gone and whose links are 0, at the head of
@@ -106,6 +123,10 @@ fn unlist(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
             return c.store(ctx.vol, ctx.txn);
         }
         cur = after;
+    }
+    // Without a journal `begin` does not list its inode.
+    if cur == 0 && !journaled(ctx) && next == 0 {
+        return Ok(());
     }
     Err(invalid("orphan list", u64::from(number)))
 }

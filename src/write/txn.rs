@@ -33,6 +33,8 @@ pub(crate) struct Txn {
     /// Staged blocks that say what is in use: bitmaps, descriptors, the
     /// superblock.
     allocation: BTreeSet<u64>,
+    /// Inodes stored, taken or freed (see [`Txn::touch_inode`]).
+    inodes: BTreeSet<u32>,
 }
 
 impl Txn {
@@ -109,6 +111,17 @@ impl Txn {
     /// without a journal writes before or after the rest (see `write_home`).
     pub fn mark_allocation(&mut self, number: u64) {
         self.allocation.insert(number);
+    }
+
+    /// Notes that inode `number` was stored, taken or freed: quotas charge
+    /// what changed in these at commit.
+    pub fn touch_inode(&mut self, number: u32) {
+        self.inodes.insert(number);
+    }
+
+    /// The inodes stored, taken or freed in this transaction.
+    pub fn touched_inodes(&self) -> Vec<u32> {
+        self.inodes.iter().copied().collect()
     }
 
     /// Whether block `number` is staged.

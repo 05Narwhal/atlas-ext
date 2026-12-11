@@ -107,6 +107,9 @@ pub(crate) struct Superblock {
     pub journal_inode: u32,
     pub last_orphan: u32,
     pub orphan_file_inode: u32,
+    /// The user, group and project quota files (`s_usr_quota_inum`,
+    /// `s_grp_quota_inum`, `s_prj_quota_inum`); 0 for none.
+    pub quota_inodes: [u32; 3],
     /// The multi-mount protection block and its update interval in seconds.
     pub mmp_block: u64,
     pub mmp_interval: u16,
@@ -311,6 +314,7 @@ impl Superblock {
             journal_inode: le32(raw, 0xE0)?,
             last_orphan: le32(raw, 0xE8)?,
             orphan_file_inode: le32(raw, 0x280)?,
+            quota_inodes: [le32(raw, 0x240)?, le32(raw, 0x244)?, le32(raw, 0x26C)?],
             mmp_block: u64::from(le32(raw, 0x168)?) | (u64::from(le32(raw, 0x16C)?) << 32),
             mmp_interval: le16(raw, 0x166)?,
             first_meta_bg: le32(raw, 0x104)?,

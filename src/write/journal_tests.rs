@@ -26,7 +26,7 @@ use crate::test_image::{fixture, pattern};
 type Tree = BTreeMap<String, String>;
 
 /// Clean volumes with a journal of each kind.
-const JOURNALED: [&str; 5] = ["j3", "j1", "j4k", "v2", "j8"];
+const JOURNALED: [&str; 6] = ["j3", "j1", "j4k", "v2", "j8", "q4"];
 /// Volumes copied while mounted: a journal to apply, and unfinished deletions.
 const PENDING: [&str; 3] = ["dirty4", "dirty3", "v2"];
 const MODES: [CutMode; 3] = [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector];
@@ -148,8 +148,13 @@ fn cleaned(name: &str) -> Vec<u8> {
 }
 
 fn problems(target: &Arc<MemTarget>) -> Vec<String> {
-    let s = open(target);
-    s.alloc.check_allocation(&s.vol).expect("check")
+    let mut s = open(target);
+    let mut found = s.alloc.check_allocation(&s.vol).expect("check");
+    found.extend(
+        s.run(|ctx, _| super::quota::verify(ctx))
+            .expect("quota check"),
+    );
+    found
 }
 
 /// The journal of an image, as it stands (it may hold transactions).
@@ -430,7 +435,14 @@ fn o_symlink(name: &'static str, len: usize) -> Step {
 /// that does not fit goes through the orphan list.
 fn o_remove_small(name: &'static str, room: u64) -> Step {
     Box::new(move |s: &mut Session| {
-        s.limit_journal_for_test(room);
+        // A step that frees blocks also changes one leaf per quota file: the
+        // smallest step needs that much more room (a real journal, 1024
+        // blocks at least, always has it).
+        let quotas = super::quota::tracked(&s.vol.sb)?
+            .iter()
+            .filter(|&&n| n != 0)
+            .count() as u64;
+        s.limit_journal_for_test(room + quotas);
         ops::unlink(s, ROOT, name.as_bytes(), now())
     })
 }
@@ -590,6 +602,12 @@ fn operations() -> Vec<Op> {
                 o_change("f", ops::Change::Mode(0o600)),
                 o_change("f", ops::Change::Owner(1000, 1000)),
             ],
+        ),
+        op(
+            // Ids no quota file holds: new tree nodes, a leaf, the file grows.
+            "ops: owner to new ids",
+            vec![make_file(ROOT, "f", 7000, 26)],
+            vec![o_change("f", ops::Change::Owner(0x0201_0203, 0x0304_0506))],
         ),
         op(
             "ops: hard link",
@@ -859,7 +877,7 @@ fn an_uncut_operation_ends_clean_and_empty() {
             );
             let found = problems(&target);
             assert!(found.is_empty(), "{name} / {}: {found:?}", op.name);
-            let (vol, _) = super::open(dynamic(&target)).expect("open");
+            let (vol, _) = super::open_charged(dynamic(&target)).expect("open");
             Journal::open(&vol, false).expect("journal empty");
             assert!(!tree(&target.snapshot()).expect("tree").is_empty());
         }
@@ -1153,7 +1171,7 @@ fn a_session_that_failed_leaves_the_flag_for_the_next_open() {
 
 // ---- volumes with no journal ----
 
-const PLAIN: [&str; 3] = ["p2", "p4", "p8"];
+const PLAIN: [&str; 4] = ["p2", "p4", "p8", "q1"];
 
 fn state_of(image: &[u8]) -> u16 {
     maybe_state(image).expect("sb")

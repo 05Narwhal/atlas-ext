@@ -29,6 +29,9 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
     for p in alloc_problems {
         report.add(ProblemKind::Damage, p);
     }
+    for p in s.run(|ctx, _| super::quota::verify(ctx))? {
+        report.add(ProblemKind::Damage, p);
+    }
     let found = s.run(|ctx, _| {
         let mut names: HashMap<u32, u32> = HashMap::new();
         let mut subfolders: HashMap<u32, u32> = HashMap::new();

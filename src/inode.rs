@@ -18,6 +18,8 @@ pub(crate) mod flags {
     pub const EA_INODE: u32 = 0x20_0000;
     pub const INLINE_DATA: u32 = 0x1000_0000;
     pub const CASEFOLD: u32 = 0x4000_0000;
+    /// Children take this folder's project id (`EXT4_PROJINHERIT_FL`).
+    pub const PROJINHERIT: u32 = 0x2000_0000;
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ pub(crate) struct Inode {
     pub sectors: u64,
     /// The block of external extended attributes, or 0.
     pub xattr_block: u64,
+    /// The project id (`i_projid`), 0 when the extra fields do not reach it.
+    pub projid: u32,
     pub atime: Timestamp,
     pub mtime: Timestamp,
     pub crtime: Option<Timestamp>,
@@ -136,6 +140,7 @@ impl Inode {
             block: take(raw, 0x28)?,
             sectors,
             xattr_block,
+            projid: word(0x9C)?,
             atime: time(le32(raw, 8)?, word(0x8C)?),
             mtime: time(le32(raw, 0x10)?, word(0x88)?),
             crtime,

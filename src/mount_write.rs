@@ -88,7 +88,11 @@ pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
     // something that can be finished (a journal still to replay may change
     // it, so then the mount judges it).
     if !recovering && (sb.last_orphan != 0 || sb.has_ro(crate::sb::ro_compat::ORPHAN_PRESENT)) {
-        crate::mount(source)?.orphan_list_finishable()?;
+        crate::mount(Arc::clone(&source))?.orphan_list_finishable()?;
+    }
+    // The quota files are judged whole by the mount: so here.
+    if !recovering {
+        crate::write::quota::preflight(source)?;
     }
     Ok(())
 }

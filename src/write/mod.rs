@@ -25,6 +25,7 @@ mod layout;
 pub(crate) mod mmp;
 pub(crate) mod ops;
 pub(crate) mod orphan;
+pub(crate) mod quota;
 pub(crate) mod session;
 pub(crate) mod txn;
 mod verify;
@@ -45,6 +46,8 @@ mod ops_tests;
 #[doc(hidden)]
 pub mod probe;
 #[cfg(test)]
+mod quota_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
@@ -62,8 +65,8 @@ const STATE_ERRORS: u16 = 2;
 
 /// Why a volume must not be written, if it must not.
 ///
-/// Uncommon features that are to be written (clusters, quotas, multi-mount
-/// protection) are listed here until the code that keeps each one right is in.
+/// Quotas are not a reason: a [`session::Session`] charges them
+/// (`quota.rs`); the bare writers of the probes refuse them in [`open`].
 pub(crate) fn refusal(sb: &Superblock) -> Option<&'static str> {
     refusal_with(sb, false)
 }
@@ -75,8 +78,6 @@ pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static
         Some("features this program does not know how to keep right")
     } else if sb.has_ro(ro_compat::READONLY) {
         Some("the volume is marked read-only")
-    } else if sb.has_ro(ro_compat::QUOTA | ro_compat::PROJECT) {
-        Some("writing a volume with internal quotas is not built yet")
     } else if sb.has_incompat(incompat::MMP) && mmp::refusal(sb).is_some() {
         mmp::refusal(sb)
     } else if !recovering && sb.has_incompat(incompat::RECOVER) {
@@ -92,8 +93,21 @@ pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static
     }
 }
 
-/// The volume in `target`, opened for the write side.
+/// The volume in `target`, opened for a writer that does not charge quotas
+/// (the probes): a volume that keeps quotas is refused.
 pub(crate) fn open(target: Arc<dyn BlockTarget>) -> Result<(Volume, alloc::Allocator)> {
+    let (vol, alloc) = open_charged(target)?;
+    if quota::tracked(&vol.sb)?.iter().any(|&n| n != 0) {
+        return Err(Error::Unsupported(
+            "this writer does not charge quotas".into(),
+        ));
+    }
+    Ok((vol, alloc))
+}
+
+/// The volume in `target`, opened for the write side; the caller charges
+/// quotas ([`session::Session`]).
+pub(crate) fn open_charged(target: Arc<dyn BlockTarget>) -> Result<(Volume, alloc::Allocator)> {
     let sb = crate::superblock(&*target)?;
     if let Some(reason) = refusal(&sb) {
         return Err(Error::Unsupported(reason.into()));

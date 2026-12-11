@@ -21,6 +21,7 @@ use super::alloc::Allocator;
 use super::file::File;
 use super::inode::WInode;
 use super::journal::{self, Journal, TOO_BIG, is_too_big};
+use super::quota::Quotas;
 use super::txn::Txn;
 use super::{Ctx, STATE_CLEAN, refusal_with};
 use crate::Volume;
@@ -102,6 +103,8 @@ pub(crate) struct Session {
     in_use: bool,
     /// A write failed part way: nothing more may be written.
     failed: bool,
+    /// The quota files the volume keeps, charged at every commit.
+    quotas: Option<Quotas>,
 }
 
 impl Session {
@@ -118,15 +121,22 @@ impl Session {
         };
         let opened = (|| {
             Self::recover(&target)?;
-            let (vol, alloc) = super::open(Arc::clone(&target))?;
+            let (vol, alloc) = super::open_charged(Arc::clone(&target))?;
             let journal = if vol.sb.has_compat(compat::HAS_JOURNAL) {
                 Some(Journal::open(&vol, false)?)
             } else {
                 None
             };
-            Ok((vol, alloc, journal))
+            // Judged whole before anything is written, orphans included.
+            let mut none = Txn::new();
+            let quotas = Quotas::open(&Ctx {
+                vol: &vol,
+                alloc: &alloc,
+                txn: &mut none,
+            })?;
+            Ok((vol, alloc, journal, quotas))
         })();
-        let (vol, alloc, journal) = match opened {
+        let (vol, alloc, journal, quotas) = match opened {
             Ok(parts) => parts,
             Err(e) => {
                 // The volume was taken: give it back before saying no.
@@ -144,6 +154,7 @@ impl Session {
             mmp,
             in_use: false,
             failed: false,
+            quotas,
         };
         if session.vol.sb.last_orphan != 0
             || session.vol.sb.has_ro(crate::sb::ro_compat::ORPHAN_PRESENT)
@@ -246,6 +257,14 @@ impl Session {
     /// journal.
     pub fn commit(&mut self, mut txn: Txn) -> Result<()> {
         self.usable()?;
+        // Quotas first: growing a quota file takes blocks the sealing counts.
+        if let Some(q) = &self.quotas {
+            q.charge(&mut Ctx {
+                vol: &self.vol,
+                alloc: &self.alloc,
+                txn: &mut txn,
+            })?;
+        }
         let Some(sealed) = self.alloc.prepare(&self.vol, &mut txn)? else {
             return Ok(());
         };

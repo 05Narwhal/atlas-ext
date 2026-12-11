@@ -79,6 +79,22 @@ impl File {
                 "not a file or folder this can change".into(),
             ));
         }
+        let orphan = unnamed && ino.links() == 0;
+        Self::with_map(ctx, ino, orphan)
+    }
+
+    /// A quota file: a reserved (or superblock-named) regular file whose
+    /// blocks hold metadata the caller stages. Never inline.
+    pub(super) fn open_quota(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        if ino.mode() & 0xF000 != 0x8000 || ino.is(flags::INLINE_DATA) {
+            return Err(Error::Unsupported(
+                "a quota file that is not a plain file".into(),
+            ));
+        }
+        Self::with_map(ctx, ino, false)
+    }
+
+    fn with_map(ctx: &Ctx<'_>, ino: WInode, orphan: bool) -> Result<Self> {
         let kind = if ino.is(flags::INLINE_DATA) {
             Kind::Inline
         } else if ino.is(flags::EXTENTS) {
@@ -93,7 +109,6 @@ impl File {
         if ino.is(flags::ENCRYPT) {
             return Err(Error::Unsupported("an encrypted file".into()));
         }
-        let orphan = unnamed && ino.links() == 0;
         Ok(Self { ino, kind, orphan })
     }
 
@@ -309,6 +324,36 @@ impl File {
             return Err(invalid("an unwritten folder block", lblk));
         }
         Ok(Some(run.pblk.saturating_add(lblk.saturating_sub(run.lblk))))
+    }
+
+    /// Block `lblk` of a file whose contents are metadata staged in the
+    /// transaction (a quota file): mapped when it is a hole. Returns the
+    /// volume block and whether it is new; the caller stages a new block's
+    /// contents and sets the size.
+    pub(super) fn map_staged(&mut self, ctx: &mut Ctx<'_>, lblk: u64) -> Result<(u64, bool)> {
+        if let Some(p) = self.physical(ctx, lblk)? {
+            return Ok((p, false));
+        }
+        let goal = self.goal(ctx, lblk)?;
+        match &mut self.kind {
+            Kind::Extents(m) => {
+                m.map_range(ctx, lblk, 1, goal)?;
+            }
+            Kind::Pointers(m) => {
+                m.map_range(ctx, &mut self.ino, lblk, 1, goal)?;
+            }
+            Kind::Inline => return Err(other("a block for an inline file")),
+        }
+        let p = self
+            .physical(ctx, lblk)?
+            .ok_or_else(|| other("a block just mapped"))?;
+        Ok((p, true))
+    }
+
+    /// Sets the size of a file whose blocks the caller keeps (see
+    /// [`File::map_staged`]).
+    pub(super) fn set_len(&mut self, size: u64) -> Result<()> {
+        self.ino.set_size(size)
     }
 
     /// Maps one more block at the end of a folder and counts it in the size.
