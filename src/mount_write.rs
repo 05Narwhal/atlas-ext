@@ -81,6 +81,9 @@ pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
     if let Some(reason) = crate::write::refusal_with(&sb, recovering) {
         return Err(Error::Unsupported(reason.into()));
     }
+    if sb.has_incompat(crate::sb::incompat::MMP) {
+        crate::write::mmp::preflight(&*source, &sb)?;
+    }
     // The list of unfinished deletions is finished by the mount: it must be
     // something that can be finished (a journal still to replay may change
     // it, so then the mount judges it).

@@ -22,6 +22,7 @@ mod ibody;
 pub(crate) mod inode;
 mod journal;
 mod layout;
+pub(crate) mod mmp;
 pub(crate) mod ops;
 pub(crate) mod orphan;
 pub(crate) mod session;
@@ -36,6 +37,8 @@ mod file_tests;
 mod journal_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod mmp_tests;
 #[cfg(test)]
 mod ops_tests;
 #[cfg(any(test, feature = "test-util"))]
@@ -74,8 +77,8 @@ pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static
         Some("the volume is marked read-only")
     } else if sb.has_ro(ro_compat::QUOTA | ro_compat::PROJECT) {
         Some("writing a volume with internal quotas is not built yet")
-    } else if sb.has_incompat(incompat::MMP) {
-        Some("writing a volume with multi-mount protection is not built yet")
+    } else if sb.has_incompat(incompat::MMP) && mmp::refusal(sb).is_some() {
+        mmp::refusal(sb)
     } else if !recovering && sb.has_incompat(incompat::RECOVER) {
         Some("its journal holds changes that are not yet applied")
     } else if !recovering && sb.state & STATE_ERRORS != 0 {

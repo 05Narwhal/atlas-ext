@@ -96,6 +96,8 @@ pub(crate) struct Session {
     pub alloc: Allocator,
     pub target: Arc<dyn BlockTarget>,
     journal: Option<Journal>,
+    /// The hold on a volume with multi-mount protection.
+    mmp: Option<super::mmp::Mmp>,
     /// The volume is flagged as being written.
     in_use: bool,
     /// A write failed part way: nothing more may be written.
@@ -107,18 +109,39 @@ impl Session {
     /// committed transactions is applied first (that is a write: the caller
     /// has been given leave to write this volume).
     pub fn open(target: Arc<dyn BlockTarget>) -> Result<Self> {
-        Self::recover(&target)?;
-        let (vol, alloc) = super::open(Arc::clone(&target))?;
-        let journal = if vol.sb.has_compat(compat::HAS_JOURNAL) {
-            Some(Journal::open(&vol, false)?)
+        // Multi-mount protection first: nothing is written before the volume is ours.
+        let first = crate::superblock(&*target)?;
+        let mmp = if first.has_incompat(incompat::MMP) {
+            Some(super::mmp::Mmp::take(&target, &first)?)
         } else {
             None
+        };
+        let opened = (|| {
+            Self::recover(&target)?;
+            let (vol, alloc) = super::open(Arc::clone(&target))?;
+            let journal = if vol.sb.has_compat(compat::HAS_JOURNAL) {
+                Some(Journal::open(&vol, false)?)
+            } else {
+                None
+            };
+            Ok((vol, alloc, journal))
+        })();
+        let (vol, alloc, journal) = match opened {
+            Ok(parts) => parts,
+            Err(e) => {
+                // The volume was taken: give it back before saying no.
+                if let Some(m) = mmp {
+                    let _ = m.release();
+                }
+                return Err(e);
+            }
         };
         let mut session = Self {
             vol,
             alloc,
             target,
             journal,
+            mmp,
             in_use: false,
             failed: false,
         };
@@ -153,6 +176,18 @@ impl Session {
         journal::recover(target, &sb)?;
         patch_superblock(&**target, |raw| mark_clean(raw, true))?;
         target.flush()
+    }
+
+    /// Keeps the multi-mount protection block fresh; fails (and ends the
+    /// session) when another writer has taken the volume.
+    fn hold(&mut self) -> Result<()> {
+        if let Some(m) = &mut self.mmp
+            && let Err(e) = m.tick()
+        {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn usable(&self) -> Result<()> {
@@ -192,6 +227,7 @@ impl Session {
         f: impl FnOnce(&mut Ctx<'_>, &dyn BlockTarget) -> Result<R>,
     ) -> Result<R> {
         self.usable()?;
+        self.hold()?;
         let mut txn = Txn::new();
         let out = {
             let mut ctx = Ctx {
@@ -275,6 +311,7 @@ impl Session {
         let mut chunk = CHUNK.max(block);
         let mut at = 0u64;
         while at < len {
+            self.hold()?;
             let n = chunk.min(len.saturating_sub(at));
             let mut buf = vec![0u8; to_usize(n)?];
             fill(at, &mut buf)?;
@@ -301,13 +338,29 @@ impl Session {
     /// Ends the session: the volume is no longer flagged as being written.
     /// After a failed write the flag stays: the next open recovers the journal
     /// (or, with none, a check is due).
-    pub fn close(self) -> Result<()> {
+    pub fn close(mut self) -> Result<()> {
         if self.in_use && !self.failed {
             let journaled = self.journal.is_some();
             patch_superblock(&*self.target, |raw| mark_clean(raw, journaled))?;
             self.target.flush()?;
         }
-        Ok(())
+        // The volume goes back last, and only after a session that did not fail.
+        match self.mmp.take() {
+            Some(m) if !self.failed => m.release(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for Session {
+    /// A session that is dropped without a close (an error while opening, a
+    /// panic) still gives the volume back, unless a write failed.
+    fn drop(&mut self) {
+        if let Some(m) = self.mmp.take()
+            && !self.failed
+        {
+            let _ = m.release();
+        }
     }
 }
 

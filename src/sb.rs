@@ -107,6 +107,9 @@ pub(crate) struct Superblock {
     pub journal_inode: u32,
     pub last_orphan: u32,
     pub orphan_file_inode: u32,
+    /// The multi-mount protection block and its update interval in seconds.
+    pub mmp_block: u64,
+    pub mmp_interval: u16,
     pub first_meta_bg: u32,
     pub backup_groups: [u32; 2],
     pub hash_seed: [u32; 4],
@@ -308,6 +311,8 @@ impl Superblock {
             journal_inode: le32(raw, 0xE0)?,
             last_orphan: le32(raw, 0xE8)?,
             orphan_file_inode: le32(raw, 0x280)?,
+            mmp_block: u64::from(le32(raw, 0x168)?) | (u64::from(le32(raw, 0x16C)?) << 32),
+            mmp_interval: le16(raw, 0x166)?,
             first_meta_bg: le32(raw, 0x104)?,
             backup_groups: [le32(raw, 0x24C)?, le32(raw, 0x250)?],
             hash_seed,
