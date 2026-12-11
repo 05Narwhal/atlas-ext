@@ -106,7 +106,15 @@ fn walk_with(
                 rows.insert(rel.clone(), "d".into());
                 walk_with(fs, node, &rel, rows, lossy)?;
             } else if kind == NodeKind::Symlink {
-                rows.insert(rel, "l".into());
+                let target = fs.open(node, Stream::Data).ok().and_then(|source| {
+                    let mut data = vec![0u8; usize::try_from(source.len()).ok()?];
+                    source.read_at(0, &mut data).ok()?;
+                    Some(data)
+                });
+                rows.insert(
+                    rel,
+                    target.map_or("l".into(), |t| format!("l {:016x}", fnv(&t))),
+                );
             } else {
                 let read = fs
                     .open(node, Stream::Data)
@@ -388,6 +396,45 @@ fn o_move(name: &'static str, into: &'static str) -> Step {
     })
 }
 
+/// A second name `to` in the root for `name`.
+fn o_link(name: &'static str, to: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        ops::link(s, n, ROOT, to.as_bytes(), now())
+    })
+}
+
+/// A symbolic link `name` in the root whose target is `len` bytes long.
+fn o_symlink(name: &'static str, len: usize) -> Step {
+    Box::new(move |s: &mut Session| {
+        let meta = ops::Meta {
+            mode: 0o777,
+            uid: 7,
+            gid: 8,
+        };
+        let target: Vec<u8> = (0..len).map(|k| b'a' + (k % 26) as u8).collect();
+        ops::make_symlink(
+            s,
+            ROOT,
+            name.as_bytes(),
+            &target,
+            &ops::Dates::default(),
+            meta,
+            now(),
+        )
+        .map(|_| ())
+    })
+}
+
+/// Removes `name` with the journal cut down to `room` blocks, so that a file
+/// that does not fit goes through the orphan list.
+fn o_remove_small(name: &'static str, room: u64) -> Step {
+    Box::new(move |s: &mut Session| {
+        s.limit_journal_for_test(room);
+        ops::unlink(s, ROOT, name.as_bytes(), now())
+    })
+}
+
 fn o_remove(name: &'static str) -> Step {
     Box::new(move |s: &mut Session| ops::unlink(s, ROOT, name.as_bytes(), now()))
 }
@@ -543,6 +590,33 @@ fn operations() -> Vec<Op> {
                 o_change("f", ops::Change::Mode(0o600)),
                 o_change("f", ops::Change::Owner(1000, 1000)),
             ],
+        ),
+        op(
+            "ops: hard link",
+            vec![make_file(ROOT, "f", 900, 30)],
+            vec![o_link("f", "second-name")],
+        ),
+        op(
+            "ops: remove one of two names",
+            vec![make_file(ROOT, "f", 900, 31), o_link("f", "second")],
+            vec![o_remove("f")],
+        ),
+        op(
+            "ops: remove the last of two names",
+            vec![make_file(ROOT, "f", 4000, 32), o_link("f", "second")],
+            vec![o_remove("f"), o_remove("second")],
+        ),
+        op("ops: fast symlink", vec![], vec![o_symlink("l", 20)]),
+        op("ops: slow symlink", vec![], vec![o_symlink("l", 300)]),
+        op(
+            "ops: remove a slow symlink",
+            vec![o_symlink("l", 300)],
+            vec![o_remove("l")],
+        ),
+        op(
+            "ops: remove a big file through the list",
+            vec![make_file(ROOT, "f", 300 << 10, 33)],
+            vec![o_remove_small("f", 7)],
         ),
         op(
             "a folder that grows an index",
@@ -1442,6 +1516,31 @@ fn a_files_data_is_flushed_before_the_commit_block() {
         assert!(
             events[carried..commit].contains(&Event::Flush),
             "{name}: no flush between the data and the commit block"
+        );
+    }
+}
+
+#[test]
+fn the_big_remove_of_the_cut_tests_goes_through_the_orphan_list() {
+    use std::sync::atomic::Ordering;
+    for name in JOURNALED {
+        let base = cleaned(name);
+        let op = operations()
+            .into_iter()
+            .find(|o| o.name == "ops: remove a big file through the list")
+            .expect("op");
+        let image = prepared(&base, &op);
+        let before = ops::LISTED_REMOVALS.load(Ordering::Relaxed);
+        let target = mem(image);
+        run_steps(&target, &op.steps);
+        assert!(
+            ops::LISTED_REMOVALS.load(Ordering::Relaxed) > before,
+            "{name}: the removal fit one transaction after all"
+        );
+        assert!(problems(&target).is_empty(), "{name}");
+        assert!(
+            !tree(&target.snapshot()).unwrap().contains_key("/f"),
+            "{name}"
         );
     }
 }

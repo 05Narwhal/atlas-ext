@@ -35,6 +35,8 @@ mod file_tests;
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod ops_tests;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -76,10 +78,6 @@ pub(crate) fn refusal_with(sb: &Superblock, recovering: bool) -> Option<&'static
         Some("writing a volume with multi-mount protection is not built yet")
     } else if !recovering && sb.has_incompat(incompat::RECOVER) {
         Some("its journal holds changes that are not yet applied")
-    } else if !recovering && sb.has_ro(ro_compat::ORPHAN_PRESENT) {
-        // The list of the superblock is finished when a session opens; the
-        // orphan file is not read for finishing yet.
-        Some("it has unfinished deletions in its orphan file")
     } else if !recovering && sb.state & STATE_ERRORS != 0 {
         Some("it is marked as having errors: check it first")
     } else if !recovering && !sb.has_compat(compat::HAS_JOURNAL) && sb.state & STATE_CLEAN == 0 {
@@ -145,6 +143,35 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    /// Turns off a read-only-compatible feature in the superblock.
+    pub fn clear_ro_compat(&mut self, bit: u32) -> Result<()> {
+        let sb = &self.vol.sb;
+        let at = usize::try_from(
+            crate::sb::SB_OFFSET
+                .checked_rem(self.vol.block_len())
+                .unwrap_or(0),
+        )
+        .map_err(|_| crate::bytes::other("superblock"))?;
+        let block = sb.superblock_block();
+        self.txn.mark_allocation(block);
+        let raw = self
+            .txn
+            .edit(self.vol, block)?
+            .get_mut(at..at.saturating_add(crate::sb::SB_LEN))
+            .ok_or_else(|| crate::bytes::other("superblock"))?;
+        let now = crate::bytes::le32(raw, 0x64)? & !bit;
+        raw.get_mut(0x64..0x68)
+            .ok_or_else(|| crate::bytes::other("superblock"))?
+            .copy_from_slice(&now.to_le_bytes());
+        if sb.metadata_csum() {
+            let sum = crate::crc::crc32c(!0, crate::bytes::slice(raw, 0, 0x3FC)?);
+            raw.get_mut(0x3FC..0x400)
+                .ok_or_else(|| crate::bytes::other("superblock"))?
+                .copy_from_slice(&sum.to_le_bytes());
+        }
+        Ok(())
+    }
+
     /// Whether any block of `range` is one of the volume's own: a superblock
     /// or descriptor copy, a bitmap, an inode table. File data and tree nodes
     /// never go there, whatever a damaged tree says.

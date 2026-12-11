@@ -17,8 +17,8 @@ use std::time::SystemTime;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, CheckReport, DirBatch, DirProgress, DirStream, Extent, FileSystem,
-    FileSystemWrite, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, SetTimes, Stream,
-    Timestamp, UnixMeta, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
+    FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, SetTimes,
+    Stream, Timestamp, UnixMeta, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -84,7 +84,7 @@ pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
     // The list of unfinished deletions is finished by the mount: it must be
     // something that can be finished (a journal still to replay may change
     // it, so then the mount judges it).
-    if !recovering && sb.last_orphan != 0 {
+    if !recovering && (sb.last_orphan != 0 || sb.has_ro(crate::sb::ro_compat::ORPHAN_PRESENT)) {
         crate::mount(source)?.orphan_list_finishable()?;
     }
     Ok(())
@@ -351,6 +351,7 @@ impl FileSystemWrite for ExtWrite {
         }
         let mut support = WriteSupport::all();
         support.unix = Allowed::Yes;
+        support.links = Allowed::Yes;
         if node.0 == u64::from(ROOT) {
             let no = Allowed::No("the top folder cannot be changed".into());
             support.rename = no.clone();
@@ -442,6 +443,54 @@ impl FileSystemWrite for ExtWrite {
         })?;
         held(&self.names).remove(&node.0);
         Ok(())
+    }
+
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let bytes = valid_name(name)?;
+        let number = Self::dir_number(node)?;
+        let to = Self::dir_number(new_parent)?;
+        let at = now();
+        self.change(|s| ops::link(s, number, to, bytes, at))
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let bytes = valid_name(name)?;
+        let dir = Self::dir_number(parent)?;
+        let at = now();
+        self.change(|s| ops::unlink(s, dir, bytes, at))?;
+        // No node is shown under this name any more.
+        held(&self.names).retain(|_, (d, n)| !(*d == dir && n == name));
+        Ok(())
+    }
+
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        if !matches!(kind, LinkKind::Symlink { .. }) {
+            return Err(Error::unsupported("junctions"));
+        }
+        let bytes = valid_name(name)?;
+        let dir = Self::dir_number(parent)?;
+        let at = now();
+        let meta = Self::meta_of(None, None, 0o777);
+        let made = self.change(|s| {
+            ops::make_symlink(
+                s,
+                dir,
+                bytes,
+                target.as_bytes(),
+                &Self::dates(times),
+                meta,
+                at,
+            )
+        })?;
+        note(&self.names, u64::from(made), dir, name);
+        Ok(NodeId(u64::from(made)))
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {

@@ -27,13 +27,26 @@ use super::inode::WInode;
 use super::journal::is_too_big;
 use super::orphan;
 use super::session::Session;
-use crate::bytes::to_usize;
+use crate::bytes::{invalid, le32, other, to_usize};
+use crate::crc::crc32c;
 use crate::inode::flags;
 
 /// The root folder's inode.
 pub(crate) const ROOT: u32 = 2;
 /// The file-type byte of a regular file's entry.
 pub(crate) const FT_FILE: u8 = 1;
+/// Removals that went through the orphan list (a count the tests look at).
+#[cfg(test)]
+pub(crate) static LISTED_REMOVALS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// The file-type byte of a symbolic link's entry.
+pub(crate) const FT_SYMLINK: u8 = 7;
+/// A fast symbolic link's target is shorter than `i_block`.
+const FAST_LINK: usize = 60;
+/// Longest target the kernel takes.
+const PATH_MAX: usize = 4096;
+/// Names one item can have at most (`EXT4_LINK_MAX`).
+const LINK_MAX: u16 = 65_000;
 /// The inode flags that forbid changes: immutable and append-only.
 const LOCKED: u32 = 0x10 | 0x20;
 /// Names the format allows are this long at most.
@@ -360,6 +373,54 @@ pub(super) fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()>
     Ok(())
 }
 
+/// Gives back the block of external attributes `ino` names: one owner fewer,
+/// and the block goes with the last one.
+pub(super) fn drop_attribute_block(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Result<()> {
+    let at = ino.acl_block();
+    if at == 0 {
+        return Ok(());
+    }
+    if at < ctx.vol.sb.first_data_block || at >= ctx.vol.sb.blocks {
+        return Err(invalid("i_file_acl", at));
+    }
+    // Values kept in inodes of their own would be left behind.
+    let shown = ctx.vol.inode(ino.number)?;
+    if crate::xattr::list(ctx.vol, &shown)?
+        .iter()
+        .any(|x| matches!(x.value, crate::xattr::Value::Inode { .. }))
+    {
+        return Err(Error::Unsupported(
+            "removing an item whose attribute values are in inodes of their own".into(),
+        ));
+    }
+    let block = ctx.txn.read(ctx.vol, at)?;
+    let owners = le32(&block, 4)?;
+    if le32(&block, 0)? != 0xEA02_0000 || owners == 0 {
+        return Err(invalid("extended attribute block header", at));
+    }
+    if owners > 1 {
+        let csum = ctx.vol.sb.metadata_csum();
+        let seed = ctx.vol.sb.csum_seed;
+        let edit = ctx.txn.edit(ctx.vol, at)?;
+        edit.get_mut(4..8)
+            .ok_or_else(|| other("attribute block"))?
+            .copy_from_slice(&owners.saturating_sub(1).to_le_bytes());
+        if csum {
+            edit.get_mut(16..20)
+                .ok_or_else(|| other("attribute block"))?
+                .fill(0);
+            let sum = crc32c(crc32c(seed, &at.to_le_bytes()), edit);
+            edit.get_mut(16..20)
+                .ok_or_else(|| other("attribute block"))?
+                .copy_from_slice(&sum.to_le_bytes());
+        }
+    } else {
+        ctx.alloc
+            .free_blocks(ctx.vol, ctx.txn, at..at.saturating_add(1), true)?;
+    }
+    ino.clear_acl_block()
+}
+
 /// Frees what is left of an inode no folder names any more.
 fn discard(ctx: &mut Ctx<'_>, target: &dyn BlockTarget, ino: WInode, now: Timestamp) -> Result<()> {
     let number = ino.number;
@@ -376,13 +437,16 @@ fn discard(ctx: &mut Ctx<'_>, target: &dyn BlockTarget, ino: WInode, now: Timest
         ino = file.finish(ctx)?;
     } else if mode == 0xA000 && ino.sectors() == 0 && !ino.is(flags::EXTENTS) {
         // A target kept in the inode: nothing to give back.
+    } else if mode == 0xA000 {
+        let mut file = File::open_link(ctx, ino)?;
+        file.truncate(ctx, target, 0, now)?;
+        ino = file.finish(ctx)?;
     } else if matches!(mode, 0x1000 | 0x2000 | 0x6000 | 0xC000) {
         // Devices, pipes and sockets own no blocks.
     } else {
-        return Err(Error::Unsupported(
-            "removing a symbolic link whose target is in a block".into(),
-        ));
+        return Err(Error::Unsupported("removing this kind of item".into()));
     }
+    drop_attribute_block(ctx, &mut ino)?;
     ino.set_deleted(now)?;
     ino.store(ctx.vol, ctx.txn)?;
     ctx.alloc.free_inode(ctx.vol, ctx.txn, number, folder)
@@ -428,24 +492,155 @@ fn unlink_in(
 pub(crate) fn unlink(s: &mut Session, parent: u32, name: &[u8], now: Timestamp) -> Result<()> {
     match s.run(|ctx, target| unlink_in(ctx, target, parent, name, now)) {
         Err(e) if is_too_big(&e) => {
-            // Too much to give back at once: cut the file down first. Only
-            // the file's last name may do that.
+            // Too much to give back at once: the last name goes and the file
+            // is listed in one step, then it is cut down while it is listed.
+            // A cut in between leaves a nameless file the next open finishes,
+            // never a shorter file that still has its name.
+            #[cfg(test)]
+            LISTED_REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let number = s.run(|ctx, _| {
-                let dir = Folder::open(ctx, parent)?;
+                let mut dir = open_folder(ctx, parent)?;
                 let found = dir.find(ctx, name)?.ok_or_else(|| Error::NotFound {
                     node: u64::from(parent),
                 })?;
                 let ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;
+                not_locked(&ino)?;
                 if ino.mode() & 0xF000 != 0x8000 || ino.links() != 1 {
                     return Err(Error::Unsupported(super::journal::TOO_BIG.into()));
                 }
+                dir.remove(ctx, name, now)?;
+                dir.finish(ctx)?;
+                let mut ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;
+                ino.set_links(0)?;
+                ino.set_time(CTIME.0, CTIME.1, now)?;
+                orphan::push(ctx, &mut ino)?;
+                ino.store(ctx.vol, ctx.txn)?;
                 Ok(found.inode)
             })?;
-            shrink(s, number, now)?;
-            s.run(|ctx, target| unlink_in(ctx, target, parent, name, now))
+            orphan::release(s, number, now)
         }
         other => other,
     }
+}
+
+/// The type byte a folder entry gets for an inode of `mode`.
+fn entry_type(mode: u16) -> u8 {
+    match mode & 0xF000 {
+        0x8000 => FT_FILE,
+        0x4000 => FT_DIR,
+        0x2000 => 3,
+        0x6000 => 4,
+        0x1000 => 5,
+        0xC000 => 6,
+        _ => FT_SYMLINK,
+    }
+}
+
+/// One more name `name` in `to` for the item `number`: a hard link.
+pub(crate) fn link(
+    s: &mut Session,
+    number: u32,
+    to: u32,
+    name: &[u8],
+    now: Timestamp,
+) -> Result<()> {
+    s.run(|ctx, _| {
+        let ino = WInode::load(ctx.vol, ctx.txn, number)?;
+        not_locked(&ino)?;
+        let mode = ino.mode();
+        if mode & 0xF000 == 0x4000 {
+            return Err(refuse("a folder cannot have a second name"));
+        }
+        if ino.links() == 0 || number < ctx.vol.sb.first_inode {
+            return Err(Error::NotFound {
+                node: u64::from(number),
+            });
+        }
+        if ino.links() >= LINK_MAX {
+            return Err(refuse("an item can have 65 000 names at most"));
+        }
+        let mut dir = open_folder(ctx, to)?;
+        dir.insert(
+            ctx,
+            name,
+            Target {
+                inode: number,
+                file_type: entry_type(mode),
+            },
+            now,
+        )?;
+        dir.finish(ctx)?;
+        let mut ino = WInode::load(ctx.vol, ctx.txn, number)?;
+        let links = ino.links().saturating_add(1);
+        ino.set_links(links)?;
+        ino.set_time(CTIME.0, CTIME.1, now)?;
+        ino.store(ctx.vol, ctx.txn)
+    })
+}
+
+/// A new symbolic link `name` in `parent` that points at `to`: kept in the
+/// inode below 60 bytes, in a block of its own above.
+pub(crate) fn make_symlink(
+    s: &mut Session,
+    parent: u32,
+    name: &[u8],
+    to: &[u8],
+    dates: &Dates,
+    meta: Meta,
+    now: Timestamp,
+) -> Result<u32> {
+    let block = to_usize(s.vol.block_len())?;
+    if to.is_empty() || to.contains(&0) {
+        return Err(refuse("a link needs a target without NUL bytes"));
+    }
+    if to.len() >= block.min(PATH_MAX) {
+        return Err(refuse("the target of a link is too long"));
+    }
+    s.run(|ctx, target| {
+        let mut dir = open_folder(ctx, parent)?;
+        dir.check_vacant(ctx, name)?;
+        let number = ctx.alloc.alloc_inode(ctx.vol, ctx.txn, parent, false)?;
+        let mut ino = WInode::fresh(
+            ctx.vol,
+            number,
+            0o120_000 | 0o777,
+            generation(now, number),
+            now,
+        )?;
+        ino.set_links(1)?;
+        ino.set_owner(meta.uid, meta.gid)?;
+        stamp(&mut ino, dates)?;
+        let len = to.len() as u64;
+        if to.len() < FAST_LINK {
+            ino.block_mut()?
+                .get_mut(..to.len())
+                .ok_or_else(|| other("link target"))?
+                .copy_from_slice(to);
+            ino.set_size(len)?;
+            ino.store(ctx.vol, ctx.txn)?;
+        } else {
+            let mut file = File::create_link(ctx, ino)?;
+            // The whole block: what a reused block held must not stay.
+            let mut buf = vec![0u8; block];
+            buf.get_mut(..to.len())
+                .ok_or_else(|| other("link target"))?
+                .copy_from_slice(to);
+            file.write_at(ctx, target, 0, &buf, now)?;
+            file.ino.set_size(len)?;
+            file.finish(ctx)?;
+        }
+        dir.insert(
+            ctx,
+            name,
+            Target {
+                inode: number,
+                file_type: FT_SYMLINK,
+            },
+            now,
+        )?;
+        dir.finish(ctx)?;
+        Ok(number)
+    })
 }
 
 /// Moves and renames: `from_name` in `from` becomes `to_name` in `to`.

@@ -26,7 +26,8 @@ use super::ops;
 use super::session::Session;
 use crate::bytes::{invalid, le32, other, to_usize};
 use crate::crc::crc32c;
-use crate::sb::{SB_LEN, SB_OFFSET};
+use crate::orphan_file::{self, Slot};
+use crate::sb::{SB_LEN, SB_OFFSET, ro_compat};
 
 const LAST_ORPHAN: usize = 0xE8;
 /// Most inodes one list is followed through.
@@ -77,6 +78,16 @@ pub(crate) fn begin(ctx: &mut Ctx<'_>, near: u32, generation: u32, now: Timestam
     Ok(number)
 }
 
+/// Puts `ino`, whose last name is gone and whose links are 0, at the head of
+/// the list. The caller stores the inode in the same transaction.
+pub(crate) fn push(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Result<()> {
+    if ino.links() != 0 {
+        return Err(other("listing an inode that still has names"));
+    }
+    ino.set_dtime(head(ctx)?)?;
+    set_head(ctx, ino.number)
+}
+
 /// Takes `number` off the list.
 fn unlist(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
     let next = WInode::load(ctx.vol, ctx.txn, number)?.dtime()?;
@@ -103,6 +114,35 @@ fn unlist(ctx: &mut Ctx<'_>, number: u32) -> Result<()> {
 /// list and is freed. A big one is cut down in steps first; every step
 /// leaves a volume that is whole, with the inode still on the list.
 pub(crate) fn release(s: &mut Session, number: u32, now: Timestamp) -> Result<()> {
+    release_from(s, number, now, None)
+}
+
+/// Empties `slot` of the orphan file (the block's checksum follows).
+fn clear_slot(ctx: &mut Ctx<'_>, slot: &Slot) -> Result<()> {
+    let vol = ctx.vol;
+    let csum = vol.sb.metadata_csum();
+    let block = ctx.txn.edit(vol, slot.block)?;
+    let end = block.len().saturating_sub(4);
+    let entry = block
+        .get_mut(slot.at..slot.at.saturating_add(4))
+        .ok_or_else(|| other("orphan file block"))?;
+    if entry != slot.inode.to_le_bytes() {
+        return Err(invalid("orphan file entry", u64::from(slot.inode)));
+    }
+    entry.fill(0);
+    if csum {
+        let sum = orphan_file::checksum(vol, slot.block, block)?;
+        block
+            .get_mut(end..)
+            .ok_or_else(|| other("orphan file block"))?
+            .copy_from_slice(&sum.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// As [`release`]; `slot` says the inode is listed in the orphan file instead
+/// of on the list of the superblock.
+fn release_from(s: &mut Session, number: u32, now: Timestamp, slot: Option<Slot>) -> Result<()> {
     let last = |ctx: &mut Ctx<'_>, target: &dyn atlas_fs_core::io::block::BlockTarget| {
         let ino = WInode::load(ctx.vol, ctx.txn, number)?;
         if ino.links() != 0 {
@@ -113,7 +153,11 @@ pub(crate) fn release(s: &mut Session, number: u32, now: Timestamp) -> Result<()
         let mut file = File::open_unnamed(ctx, ino)?;
         file.truncate(ctx, target, 0, now)?;
         let mut ino = file.finish(ctx)?;
-        unlist(ctx, number)?;
+        ops::drop_attribute_block(ctx, &mut ino)?;
+        match &slot {
+            Some(slot) => clear_slot(ctx, slot)?,
+            None => unlist(ctx, number)?,
+        }
         // The list's link is gone: the field is the time of the deletion.
         ino.set_deleted(now)?;
         ino.store(ctx.vol, ctx.txn)?;
@@ -161,11 +205,50 @@ pub(crate) fn checked_list(ctx: &Ctx<'_>) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-/// Finishes everything on the list of the superblock. A volume whose list
-/// holds something this does not know how to finish is left as it is.
+/// What the orphan file lists, each entry judged as the list of the
+/// superblock is: a used inode of the user range, a regular file, no links.
+pub(crate) fn checked_file(ctx: &Ctx<'_>) -> Result<Vec<Slot>> {
+    let slots = orphan_file::slots(ctx.vol, &|b| ctx.txn.read(ctx.vol, b))?;
+    for slot in &slots {
+        if !ctx.alloc.inode_in_use(ctx.vol, ctx.txn, slot.inode)? {
+            return Err(invalid(
+                "orphan inode the bitmap calls free",
+                u64::from(slot.inode),
+            ));
+        }
+        let ino = WInode::load(ctx.vol, ctx.txn, slot.inode)?;
+        if ino.links() != 0 || ino.mode() & 0xF000 != 0x8000 {
+            return Err(Error::Unsupported(
+                "an unfinished truncation or folder in the orphan file: check the volume".into(),
+            ));
+        }
+    }
+    Ok(slots)
+}
+
+/// Finishes everything on the list of the superblock and in the orphan file.
+/// A volume whose lists hold something this does not know how to finish is
+/// left as it is. The `orphan_present` mark goes when the file is empty.
 pub(crate) fn finish_all(s: &mut Session, now: Timestamp) -> Result<()> {
-    for number in s.run(|ctx, _| checked_list(ctx))? {
+    // Judge both lists before anything is changed.
+    let slots = s.run(|ctx, _| checked_file(ctx))?;
+    let chain = s.run(|ctx, _| checked_list(ctx))?;
+    // One inode in both lists would be freed twice.
+    if let Some(twice) = chain.iter().find(|n| slots.iter().any(|s| s.inode == **n)) {
+        return Err(invalid("orphan inode listed twice", u64::from(*twice)));
+    }
+    for slot in slots {
+        release_from(s, slot.inode, now, Some(slot))?;
+    }
+    for number in chain {
         release(s, number, now)?;
     }
-    Ok(())
+    s.run(|ctx, _| {
+        if ctx.vol.sb.has_ro(ro_compat::ORPHAN_PRESENT)
+            && orphan_file::slots(ctx.vol, &|b| ctx.txn.read(ctx.vol, b))?.is_empty()
+        {
+            ctx.clear_ro_compat(ro_compat::ORPHAN_PRESENT)?;
+        }
+        Ok(())
+    })
 }

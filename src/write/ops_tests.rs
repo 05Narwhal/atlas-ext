@@ -19,7 +19,7 @@ use atlas_fs_core::io::block::{BlockTarget, MemTarget};
 use crate::test_image::{fixture, pattern};
 use crate::{ExtWrite, WriteOptions, mount_writable};
 
-fn bed(name: &str) -> (Arc<MemTarget>, ExtWrite) {
+pub(super) fn bed(name: &str) -> (Arc<MemTarget>, ExtWrite) {
     let target = Arc::new(MemTarget::new(fixture(name)));
     let fs = mount_writable(
         Arc::clone(&target) as Arc<dyn BlockTarget>,
@@ -59,6 +59,14 @@ fn walk(fs: &ExtWrite, dir: NodeId, prefix: &str, out: &mut BTreeMap<String, Opt
                 }
                 out.insert(path, Some(buf));
             }
+            NodeKind::Symlink => {
+                let size = fs.metadata(node).expect("metadata").size.unwrap_or(0);
+                let src = fs.open(node, Stream::Data).expect("open link");
+                let size = usize::try_from(size).expect("size");
+                let mut buf = vec![0u8; size];
+                src.read_at(0, &mut buf).expect("read link");
+                out.insert(format!("{path} -> link"), Some(buf));
+            }
             _ => {
                 out.insert(path, Some(Vec::new()));
             }
@@ -66,18 +74,18 @@ fn walk(fs: &ExtWrite, dir: NodeId, prefix: &str, out: &mut BTreeMap<String, Opt
     }
 }
 
-fn state(fs: &ExtWrite) -> BTreeMap<String, Option<Vec<u8>>> {
+pub(super) fn state(fs: &ExtWrite) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     walk(fs, fs.root(), "", &mut out);
     out
 }
 
-fn judged(fs: &ExtWrite, step: &str) {
+pub(super) fn judged(fs: &ExtWrite, step: &str) {
     let report = fs.writer().expect("writer").check().expect("check");
     assert!(report.problems.is_empty(), "{step}: {:?}", report.problems);
 }
 
-fn put(fs: &ExtWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
+pub(super) fn put(fs: &ExtWrite, parent: NodeId, name: &str, data: &[u8]) -> NodeId {
     let w = fs.writer().expect("writer");
     w.create_file(
         parent,

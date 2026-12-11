@@ -59,6 +59,14 @@ impl File {
         Self::open_inner(ctx, ino, 0x8000, true)
     }
 
+    /// A symbolic link whose target is in a block of its own. Its data is
+    /// never kept inline.
+    pub fn open_link(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        let mut file = Self::open_inner(ctx, ino, 0xA000, true)?;
+        file.orphan = true;
+        Ok(file)
+    }
+
     fn open_kind(ctx: &Ctx<'_>, ino: WInode, kind: u16) -> Result<Self> {
         Self::open_inner(ctx, ino, kind, false)
     }
@@ -103,6 +111,13 @@ impl File {
             kind,
             orphan: false,
         })
+    }
+
+    /// A new empty symbolic link whose target will be in a block of its own.
+    pub fn create_link(ctx: &Ctx<'_>, ino: WInode) -> Result<Self> {
+        let mut file = Self::create(ctx, ino)?;
+        file.orphan = true;
+        Ok(file)
     }
 
     /// Swaps what two files hold: their block maps, sizes and block counts.

@@ -86,6 +86,7 @@ mod inode;
 mod journal;
 mod map;
 mod mount_write;
+mod orphan_file;
 mod sb;
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-util"))]
@@ -588,6 +589,19 @@ impl Ext {
             }
             let (data, offset) = vol.inode_at(next)?;
             next = le32(&data, offset.saturating_add(0x14))?;
+        }
+        // The orphan file, when the volume says it is in use.
+        for slot in orphan_file::slots(vol, &|b| vol.block(b))? {
+            if seen.contains(&slot.inode) {
+                return Err(invalid("orphan inode listed twice", u64::from(slot.inode)));
+            }
+            let inode = vol.inode(slot.inode)?;
+            if inode.links != 0 || inode.mode & 0xF000 != 0x8000 {
+                return Err(Error::Unsupported(
+                    "an unfinished truncation or folder in the orphan file: check the volume"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }

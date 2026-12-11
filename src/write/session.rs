@@ -122,7 +122,9 @@ impl Session {
             in_use: false,
             failed: false,
         };
-        if session.vol.sb.last_orphan != 0 {
+        if session.vol.sb.last_orphan != 0
+            || session.vol.sb.has_ro(crate::sb::ro_compat::ORPHAN_PRESENT)
+        {
             let now = Timestamp::from_system_time(std::time::SystemTime::now());
             super::orphan::finish_all(&mut session, now)?;
         }

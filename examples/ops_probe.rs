@@ -4,7 +4,8 @@
 //! Changes a volume image through the writable mount at random, for checking
 //! the result with `e2fsck` and the kernel. Writes to the image: use a copy.
 //!
-//! `ops_probe <image> <seed> <count> [big]`
+//! `ops_probe <image> <seed> <count> [big] [plain]` (`plain`: no links, as `ext2`-style
+//! kernels of old would not mind, but kept for comparing runs)
 //!
 //! Prints `d <path>` and `f <size> <sha256> <path>` for what must be listed
 //! afterwards (only what this run made), then our own check's verdict on
@@ -62,10 +63,16 @@ fn main() -> Result<(), Error> {
     let mut files: BTreeMap<String, (NodeId, usize, [u8; 32], usize)> = BTreeMap::new();
     let digest = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
     let none = NewTimes::default();
+    // Pairs of names of one file (path a, path b, node, len, hash), made and
+    // later cut down to one name; symbolic links (path, node, target).
+    let mut pairs: Vec<(String, String, NodeId, usize, [u8; 32])> = Vec::new();
+    let mut halves: BTreeMap<String, (usize, [u8; 32])> = BTreeMap::new();
+    let mut links: BTreeMap<String, (NodeId, String)> = BTreeMap::new();
+    let kinds = if arg(4) == "plain" { 10 } else { 14 };
     for i in 0..count {
         let (dir_path, dir) =
             folders[usize::try_from(random.below(folders.len() as u64)).unwrap_or(0)].clone();
-        match random.below(10) {
+        match random.below(kinds) {
             0 | 1 if folders.len() < 60 => {
                 let name = format!("d{i}");
                 let node = w.create_dir(dir, &name, &none)?;
@@ -120,6 +127,72 @@ fn main() -> Result<(), Error> {
                 let entry = files.remove(&path).ok_or(Error::Cancelled)?;
                 w.remove(entry.0)?;
             }
+            10 | 11 => {
+                // Two names for one new file, in this folder and in another.
+                let (other_path, other) = folders
+                    [usize::try_from(random.below(folders.len() as u64)).unwrap_or(0)]
+                .clone();
+                let len = usize::try_from(random.below(70_000)).unwrap_or(0);
+                let bytes = data(len, seed ^ i ^ 0xAA);
+                let (na, nb) = (format!("ha{i}"), format!("hb{i}"));
+                let node = w.create_file(
+                    dir,
+                    &na,
+                    &mut Cursor::new(bytes.clone()),
+                    len as u64,
+                    &none,
+                    &mut |_| ControlFlow::Continue(()),
+                )?;
+                w.link(node, other, &nb)?;
+                pairs.push((
+                    format!("{dir_path}/{na}"),
+                    format!("{other_path}/{nb}"),
+                    node,
+                    len,
+                    digest(&bytes),
+                ));
+            }
+            12 if !pairs.is_empty() => {
+                // One of the two names goes: by its parent and name, or by node.
+                let pick = usize::try_from(random.below(pairs.len() as u64)).unwrap_or(0);
+                let (pa, pb, node, len, hash) = pairs.swap_remove(pick);
+                let (gone, kept) = if random.below(2) == 0 {
+                    (pa, pb)
+                } else {
+                    (pb, pa)
+                };
+                let (parent, name) = gone.rsplit_once('/').unwrap_or_default();
+                let parent_node = folders
+                    .iter()
+                    .find(|(p, _)| p == parent)
+                    .map(|(_, n)| *n)
+                    .ok_or(Error::Cancelled)?;
+                let _ = node;
+                w.remove_name(parent_node, name)?;
+                halves.insert(kept, (len, hash));
+            }
+            _ if kinds == 14 && random.below(2) == 0 => {
+                let n =
+                    [5usize, 40, 59, 60, 100, 900][usize::try_from(random.below(6)).unwrap_or(0)];
+                let target: String = (0..n)
+                    .map(|k| char::from(b'a' + u8::try_from((k + i as usize) % 26).unwrap_or(0)))
+                    .collect();
+                let name = format!("s{i}");
+                let node = w.create_link(
+                    dir,
+                    &name,
+                    &target,
+                    atlas_fs_core::fs::LinkKind::Symlink { directory: false },
+                    &none,
+                )?;
+                links.insert(format!("{dir_path}/{name}"), (node, target));
+            }
+            _ if kinds == 14 && !links.is_empty() => {
+                let pick = usize::try_from(random.below(links.len() as u64)).unwrap_or(0);
+                let path = links.keys().nth(pick).cloned().unwrap_or_default();
+                let (node, _) = links.remove(&path).ok_or(Error::Cancelled)?;
+                w.remove(node)?;
+            }
             _ => {
                 w.set_mode(dir, 0o750)?;
             }
@@ -138,6 +211,20 @@ fn main() -> Result<(), Error> {
     w.close()?;
     for (path, _) in &folders {
         println!("d {path}");
+    }
+    for (path, (target_node, target)) in &links {
+        let _ = target_node;
+        println!("l {target} {path}");
+    }
+    for (a, b, _, len, hash) in &pairs {
+        let hex: String = hash.iter().map(|x| format!("{x:02x}")).collect();
+        println!("f {len} {hex} {a}");
+        println!("f {len} {hex} {b}");
+        println!("h {a} {b}");
+    }
+    for (path, (len, hash)) in &halves {
+        let hex: String = hash.iter().map(|x| format!("{x:02x}")).collect();
+        println!("f {len} {hex} {path}");
     }
     for (path, (_, len, hash, _)) in &files {
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();

@@ -294,6 +294,18 @@ impl WInode {
         le32(&self.raw, 0x68).unwrap_or(0) != 0 || le16(&self.raw, 0x76).unwrap_or(0) != 0
     }
 
+    /// The block of external attributes (`i_file_acl`), 0 for none.
+    pub fn acl_block(&self) -> u64 {
+        u64::from(le32(&self.raw, 0x68).unwrap_or(0))
+            | (u64::from(le16(&self.raw, 0x76).unwrap_or(0)) << 32)
+    }
+
+    /// Forgets the block of external attributes.
+    pub fn clear_acl_block(&mut self) -> Result<()> {
+        self.put32(0x68, 0)?;
+        self.put16(0x76, 0)
+    }
+
     /// The deletion time; on the orphan list, the next inode on it.
     pub fn dtime(&self) -> Result<u32> {
         le32(&self.raw, 0x14)
