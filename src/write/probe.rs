@@ -542,7 +542,7 @@ pub fn fuzz_ops(data: &[u8]) {
             }
         };
         let mut bytes = Cursor::new(vec![op | 1; usize::try_from(len).unwrap_or(0)]);
-        let done = match op % 6 {
+        let done = match op % 8 {
             0 => ops::make_file(
                 &mut s,
                 ops::ROOT,
@@ -597,10 +597,29 @@ pub fn fuzz_ops(data: &[u8]) {
                 now,
             )
             .map(|_| ()),
-            _ => match names.get(&(a % 16)) {
+            5 => match names.get(&(a % 16)) {
                 Some(&n) => ops::change(&mut s, n, &Change::Mode(u16::from(b) * 7), now),
                 None => Ok(()),
             },
+            6 => match names.get(&(a % 16)) {
+                Some(&n) => ops::link(&mut s, n, ops::ROOT, format!("l{}", b % 16).as_bytes(), now),
+                None => Ok(()),
+            },
+            _ => {
+                let target: Vec<u8> = (0..usize::from(b) % 120 + 1)
+                    .map(|k| b'a' + (k % 26) as u8)
+                    .collect();
+                ops::make_symlink(
+                    &mut s,
+                    ops::ROOT,
+                    format!("s{}", a % 16).as_bytes(),
+                    &target,
+                    &Dates::default(),
+                    meta,
+                    now,
+                )
+                .map(|_| ())
+            }
         };
         let _ = done;
     }

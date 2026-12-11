@@ -110,6 +110,9 @@ fn write_crate_fuzz_seeds() {
     for (name, image) in volumes() {
         std::fs::write(root.join(name), image).expect("write seed");
     }
+    // The orphan file a crashed kernel left (16 MiB: the writer target takes it with a larger input limit).
+    std::fs::write(root.join("orphan-file"), crate::test_image::fixture("ofc"))
+        .expect("write seed");
     // Volumes with a hashed folder, for the folder writer.
     for name in ["ind", "plain", "nft", "cf", "inl", "k4"] {
         let image = crate::test_image::fixture(name);

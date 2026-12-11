@@ -373,12 +373,15 @@ pub(super) fn shrink(s: &mut Session, number: u32, now: Timestamp) -> Result<()>
     Ok(())
 }
 
-/// Gives back the block of external attributes `ino` names: one owner fewer,
-/// and the block goes with the last one.
-pub(super) fn drop_attribute_block(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Result<()> {
+/// What removing `ino` must do about its block of external attributes, judged
+/// without changing anything: `None` for no block, otherwise the block and how
+/// many inodes name it. Everything that would make the removal fail later is
+/// refused here, so that a removal that has taken the name out cannot be
+/// refused afterwards.
+fn attribute_plan(ctx: &Ctx<'_>, ino: &WInode) -> Result<Option<(u64, u32)>> {
     let at = ino.acl_block();
     if at == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if at < ctx.vol.sb.first_data_block || at >= ctx.vol.sb.blocks {
         return Err(invalid("i_file_acl", at));
@@ -398,6 +401,22 @@ pub(super) fn drop_attribute_block(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Resul
     if le32(&block, 0)? != 0xEA02_0000 || owners == 0 {
         return Err(invalid("extended attribute block header", at));
     }
+    if owners == 1 {
+        // The block goes back with its whole cluster, and must be file space.
+        let ratio = ctx.vol.sb.cluster_ratio.max(1);
+        if at.checked_rem(ratio) != Some(0) || ctx.on_structures(at..at.saturating_add(ratio))? {
+            return Err(invalid("i_file_acl", at));
+        }
+    }
+    Ok(Some((at, owners)))
+}
+
+/// Gives back the block of external attributes `ino` names: one owner fewer,
+/// and the block goes with the last one. [`attribute_plan`] has judged it.
+pub(super) fn drop_attribute_block(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Result<()> {
+    let Some((at, owners)) = attribute_plan(ctx, ino)? else {
+        return Ok(());
+    };
     if owners > 1 {
         let csum = ctx.vol.sb.metadata_csum();
         let seed = ctx.vol.sb.csum_seed;
@@ -415,8 +434,9 @@ pub(super) fn drop_attribute_block(ctx: &mut Ctx<'_>, ino: &mut WInode) -> Resul
                 .copy_from_slice(&sum.to_le_bytes());
         }
     } else {
+        let ratio = ctx.vol.sb.cluster_ratio.max(1);
         ctx.alloc
-            .free_blocks(ctx.vol, ctx.txn, at..at.saturating_add(1), true)?;
+            .free_blocks(ctx.vol, ctx.txn, at..at.saturating_add(ratio), true)?;
     }
     ino.clear_acl_block()
 }
@@ -467,6 +487,10 @@ fn unlink_in(
     let ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;
     not_locked(&ino)?;
     let folder = ino.mode() & 0xF000 == 0x4000;
+    if folder || ino.links() <= 1 {
+        // The last name takes the attribute block with it: judge that first.
+        attribute_plan(ctx, &ino)?;
+    }
     if folder {
         let child = Folder::open(ctx, found.inode)?;
         if !child.entries(ctx)?.is_empty() {
@@ -508,6 +532,8 @@ pub(crate) fn unlink(s: &mut Session, parent: u32, name: &[u8], now: Timestamp) 
                 if ino.mode() & 0xF000 != 0x8000 || ino.links() != 1 {
                     return Err(Error::Unsupported(super::journal::TOO_BIG.into()));
                 }
+                // Nothing the release would refuse may be left for after the name is gone.
+                attribute_plan(ctx, &ino)?;
                 dir.remove(ctx, name, now)?;
                 dir.finish(ctx)?;
                 let mut ino = WInode::load(ctx.vol, ctx.txn, found.inode)?;

@@ -137,7 +137,6 @@ fn a_big_file_goes_through_the_orphan_list() {
     let (_target, fs) = bed("j1");
     let w = fs.writer().expect("writer");
     let root = fs.root();
-    let before = fs.identity().expect("identity");
     for n in [2_000_000usize, 300_000] {
         let data = pattern(n, 3);
         let node = w
@@ -155,7 +154,6 @@ fn a_big_file_goes_through_the_orphan_list() {
         assert!(fs.lookup(root, "big").unwrap().is_none());
         judged(&fs, "big file removed");
     }
-    let _ = before;
 }
 
 #[test]
@@ -238,33 +236,118 @@ fn ofc_slot_gone(image: &[u8]) -> (usize, usize) {
     (at * bs, bs)
 }
 
+/// Refused for writing, the image bytes unchanged, by the mount and by the preflight.
+fn assert_refused(what: &str, image: Vec<u8>) {
+    let target = std::sync::Arc::new(atlas_fs_core::io::block::MemTarget::new(image.clone()));
+    let dynamic =
+        std::sync::Arc::clone(&target) as std::sync::Arc<dyn atlas_fs_core::io::block::BlockTarget>;
+    assert!(
+        crate::mount_writable(dynamic, crate::WriteOptions::default()).is_err(),
+        "{what}: opened for writing"
+    );
+    assert_eq!(target.snapshot(), image, "{what}: the image changed");
+    let source = std::sync::Arc::new(atlas_fs_core::io::block::MemSource::new(image))
+        as std::sync::Arc<dyn atlas_fs_core::io::block::BlockSource>;
+    assert!(
+        crate::write_check(source).is_err(),
+        "{what}: the preflight accepts it"
+    );
+}
+
+/// `image` with the first slot of the orphan file set to `number` and the
+/// block's checksum made right again.
+fn with_slot(image: &[u8], number: u32, second: Option<u32>) -> Vec<u8> {
+    let (at, bs) = ofc_slot(image);
+    let mut out = image.to_vec();
+    out[at..at + 4].copy_from_slice(&number.to_le_bytes());
+    if let Some(n) = second {
+        out[at + 4..at + 8].copy_from_slice(&n.to_le_bytes());
+    }
+    let ext = crate::mount(std::sync::Arc::new(
+        atlas_fs_core::io::block::MemSource::new(out.clone()),
+    ))
+    .expect("mount");
+    let block = (at / bs) as u64;
+    let sum = crate::orphan_file::checksum(&ext.inner.vol, block, &out[at..at + bs]).expect("sum");
+    out[at + bs - 4..at + bs].copy_from_slice(&sum.to_le_bytes());
+    out
+}
+
 #[test]
 fn a_hostile_orphan_file_is_refused_with_the_bytes_untouched() {
     let original = fixture("ofc");
     let (at, bs) = ofc_slot(&original);
-    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
-    // A flipped bit in the checksum.
     let mut bad = original.clone();
     bad[at + bs - 1] ^= 1;
-    cases.push(("checksum", bad));
-    // A number out of range (checksum kept right is the caller's problem:
-    // the range check is what is under test, so the sum is recomputed by hand
-    // below only for the live-file case).
+    assert_refused("checksum", bad);
     let mut wrong_magic = original.clone();
     wrong_magic[at + bs - 8] ^= 1;
-    cases.push(("magic", wrong_magic));
-    for (what, image) in cases {
-        let target = std::sync::Arc::new(atlas_fs_core::io::block::MemTarget::new(image.clone()));
-        let dynamic = std::sync::Arc::clone(&target)
-            as std::sync::Arc<dyn atlas_fs_core::io::block::BlockTarget>;
-        let refused = crate::mount_writable(dynamic, crate::WriteOptions::default());
-        assert!(refused.is_err(), "{what}: opened for writing");
-        assert_eq!(target.snapshot(), image, "{what}: the image changed");
-        let source = std::sync::Arc::new(atlas_fs_core::io::block::MemSource::new(image))
-            as std::sync::Arc<dyn atlas_fs_core::io::block::BlockSource>;
+    assert_refused("magic", wrong_magic);
+    // The numbers, with the checksum made right so that they are what is judged.
+    assert_refused("past the volume", with_slot(&original, 1 << 20, None));
+    assert_refused("the root", with_slot(&original, 2, None));
+    assert_refused("below the first user inode", with_slot(&original, 5, None));
+    assert_refused("a free inode", with_slot(&original, 31, None));
+    assert_refused("the same inode twice", with_slot(&original, 13, Some(13)));
+    // Inode 14 is `/g`: it still has a name.
+    assert_refused("a file that has a name", with_slot(&original, 14, None));
+    // Both lists name inode 13: set the superblock's list too.
+    let mut both = original.clone();
+    both[1024 + 0xE8..1024 + 0xEC].copy_from_slice(&13u32.to_le_bytes());
+    assert_refused("in both lists", both);
+}
+
+#[test]
+fn an_attribute_block_that_cannot_be_given_back_leaves_the_name_alone() {
+    use crate::write::inode::WInode;
+    use crate::write::ops;
+    use crate::write::session::Session;
+    let target = std::sync::Arc::new(atlas_fs_core::io::block::MemTarget::new(fixture("j1")));
+    let dynamic = || {
+        std::sync::Arc::clone(&target) as std::sync::Arc<dyn atlas_fs_core::io::block::BlockTarget>
+    };
+    let now = atlas_fs_core::fs::Timestamp::from_unix(1_800_000_000, 0);
+    let mut s = Session::open(dynamic()).expect("open");
+    let meta = ops::Meta {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    let data = pattern(100_000, 9);
+    let number = ops::make_file(
+        &mut s,
+        ops::ROOT,
+        b"victim",
+        data.len() as u64,
+        &mut std::io::Cursor::new(data),
+        &ops::Dates::default(),
+        meta,
+        &mut |_| ControlFlow::Continue(()),
+        now,
+    )
+    .expect("make");
+    // An attribute block that is a block of data: no header.
+    s.run(|ctx, _| {
+        let mut ino = WInode::load(ctx.vol, ctx.txn, number)?;
+        ino.set_acl_block_for_test(40)?;
+        ino.store(ctx.vol, ctx.txn)
+    })
+    .expect("name a bad block");
+    for room in [None, Some(7)] {
+        if let Some(room) = room {
+            s.limit_journal_for_test(room);
+        }
+        let refused = ops::unlink(&mut s, ops::ROOT, b"victim", now);
         assert!(
-            crate::write_check(source).is_err(),
-            "{what}: the preflight accepts it"
+            refused.is_err(),
+            "removal of an item with a bad attribute block"
         );
+        let named = s
+            .run(|ctx, _| {
+                let dir = crate::write::dir::Folder::open(ctx, ops::ROOT)?;
+                Ok(dir.find(ctx, b"victim")?.is_some())
+            })
+            .expect("look");
+        assert!(named, "the name is still there");
     }
 }
