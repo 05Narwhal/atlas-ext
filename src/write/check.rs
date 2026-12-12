@@ -33,7 +33,9 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
         report.add(ProblemKind::Damage, p);
     }
     let found = s.run(|ctx, _| {
-        let mut names: HashMap<u32, u32> = HashMap::new();
+        // The root has no entry in any folder: it counts as named once, so that its link
+        // count is judged like every other folder's.
+        let mut names: HashMap<u32, u32> = HashMap::from([(ROOT, 1)]);
         let mut subfolders: HashMap<u32, u32> = HashMap::new();
         let mut seen: HashSet<u32> = HashSet::new();
         let mut todo = vec![ROOT];

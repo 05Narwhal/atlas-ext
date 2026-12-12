@@ -32,6 +32,8 @@ mod verify;
 pub(crate) mod xattr;
 
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
 mod dir_tests;
 #[cfg(test)]
 mod file_tests;

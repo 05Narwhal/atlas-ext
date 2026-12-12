@@ -115,8 +115,13 @@ impl Layout {
             let end = group_of(sb, r.end.saturating_sub(1))?;
             while g <= end {
                 let kept = base(sb, g)?;
-                if r.start < kept.end && kept.start < r.end {
-                    return Err(other("a bitmap or inode table on the descriptors"));
+                // A group with no copies has an empty range: a table that
+                // flex_bg packs across the group boundary is not on it.
+                if kept.start < kept.end && r.start < kept.end && kept.start < r.end {
+                    return Err(invalid(
+                        "bitmap or inode table on the descriptors of group",
+                        g,
+                    ));
                 }
                 g = g.checked_add(1).ok_or_else(|| overflow("group number"))?;
             }
@@ -158,7 +163,69 @@ impl Layout {
     /// system's own blocks.
     pub fn is_metadata(&self, sb: &Superblock, range: &Range<u64>) -> Result<bool> {
         let kept = base(sb, group_of(sb, range.start)?)?;
-        Ok((range.start < kept.end && kept.start < range.end)
-            || self.overlapping(range).next().is_some())
+        // A group with no copies has an empty `kept`, which holds nothing (a
+        // range lies in one group, so this is only a guard).
+        Ok(
+            (kept.start < kept.end && range.start < kept.end && kept.start < range.end)
+                || self.overlapping(range).next().is_some(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_image::fixture;
+
+    /// The `groups` fixture's superblock: sparse_super, so groups 2 and 4 have
+    /// no copies and 3 has one.
+    fn sb() -> Superblock {
+        let image = fixture("groups");
+        Superblock::parse(image.get(1024..2048).unwrap()).unwrap()
+    }
+
+    /// One `[block bitmap, inode bitmap, inode table]` row per group, laid out
+    /// from `at` onwards.
+    fn rows(sb: &Superblock, at: u64) -> Vec<[u64; 3]> {
+        let table =
+            u64::from(sb.inodes_per_group) * u64::from(sb.inode_size) / u64::from(sb.block_size);
+        let mut next = at;
+        (0..sb.groups)
+            .map(|_| {
+                let row = [next, next + 1, next + 2];
+                next += 2 + table.max(1);
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_table_across_a_group_without_copies_is_accepted() {
+        let sb = sb();
+        assert!(sb.groups > 5 && !sb.has_super(4) && sb.has_super(3));
+        // The first table straddles the start of group 4 (no copies there).
+        let start = sb.group_first_block(4).unwrap() - 2;
+        let layout = Layout::new(&sb, &rows(&sb, start)).expect("flex_bg packing is valid");
+        let g4 = group_blocks(&sb, 4).unwrap();
+        assert!(layout.is_metadata(&sb, &(start..g4.start + 1)).unwrap());
+        // A range that only straddles the group's start, away from the tables, is data.
+        let far = g4.end - 4..g4.end - 2;
+        assert!(!layout.is_metadata(&sb, &far).unwrap());
+    }
+
+    #[test]
+    fn a_table_on_a_superblock_copy_is_refused_and_names_the_group() {
+        let sb = sb();
+        let mut groups = rows(&sb, 1000);
+        // Group 3's first block holds a superblock copy.
+        let on_copy = sb.group_first_block(3).unwrap();
+        if let Some(row) = groups.get_mut(0) {
+            row[0] = on_copy;
+        }
+        let err = Layout::new(&sb, &groups)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("descriptors of group"), "{err}");
     }
 }
