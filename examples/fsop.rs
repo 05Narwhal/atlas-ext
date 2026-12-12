@@ -5,7 +5,8 @@
 //! check. Writes to the image: use a copy.
 //!
 //! `fsop <image> rm <path>` | `fsop <image> ln <path> <folder> <name>` |
-//! `fsop <image> lns <folder> <name> <target>` | `fsop <image> rmname <folder> <name>`
+//! `fsop <image> lns <folder> <name> <target>` | `fsop <image> rmname <folder> <name>` |
+//! `fsop <image> setx <path> <name> <value>` | `fsop <image> rmx <path> <name>`
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -33,6 +34,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match rest.as_slice() {
         ["rm", path] => w.remove(find(path)?)?,
         ["ln", path, folder, name] => w.link(find(path)?, find(folder)?, name)?,
+        ["setx", path, name, value] => {
+            let bytes = value.as_bytes().to_vec();
+            w.write_xattr(
+                find(path)?,
+                name,
+                &mut std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+            )?;
+        }
+        ["rmx", path, name] => w.remove_xattr(find(path)?, name)?,
         ["rmname", folder, name] => w.remove_name(find(folder)?, name)?,
         ["lns", folder, name, to] => {
             w.create_link(
@@ -43,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &NewTimes::default(),
             )?;
         }
-        _ => return Err("fsop <image> rm|ln|rmname|lns ...".into()),
+        _ => return Err("fsop <image> rm|ln|rmname|lns|setx|rmx ...".into()),
     }
     let report = w.check()?;
     eprintln!("check: {} problems", report.problems.len());
