@@ -34,11 +34,11 @@ impl Entry {
     }
 }
 
-fn pad(n: usize) -> usize {
+pub(crate) fn pad(n: usize) -> usize {
     n.saturating_add(3) & !3
 }
 
-fn entry_len(e: &Entry) -> usize {
+pub(crate) fn entry_len(e: &Entry) -> usize {
     pad(16usize.saturating_add(e.name.len()))
 }
 

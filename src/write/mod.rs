@@ -29,6 +29,7 @@ pub(crate) mod quota;
 pub(crate) mod session;
 pub(crate) mod txn;
 mod verify;
+pub(crate) mod xattr;
 
 #[cfg(test)]
 mod dir_tests;
@@ -49,6 +50,8 @@ pub mod probe;
 mod quota_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod xattr_tests;
 
 use std::sync::Arc;
 

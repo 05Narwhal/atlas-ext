@@ -38,6 +38,8 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
         let mut seen: HashSet<u32> = HashSet::new();
         let mut todo = vec![ROOT];
         let mut owned: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+        // How many inodes name each block of attributes.
+        let mut attr_owners: BTreeMap<u64, u32> = BTreeMap::new();
         let mut problems: Vec<String> = Vec::new();
         let mut checked = 0u64;
         while let Some(number) = todo.pop() {
@@ -59,6 +61,10 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
             if let Err(e) = dir.check(ctx) {
                 problems.push(format!("folder {number}: {e}"));
                 continue;
+            }
+            if dir.inode().acl_block() != 0 {
+                let n = attr_owners.entry(dir.inode().acl_block()).or_insert(0);
+                *n = n.saturating_add(1);
             }
             let entries = match dir.entries(ctx) {
                 Ok(e) => e,
@@ -95,6 +101,10 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
                     todo.push(t.inode);
                 } else if seen.insert(t.inode) {
                     checked = checked.saturating_add(1);
+                    if ino.acl_block() != 0 {
+                        let n = attr_owners.entry(ino.acl_block()).or_insert(0);
+                        *n = n.saturating_add(1);
+                    }
                     if mode == 0x8000
                         && let Ok(file) = File::open(ctx, ino)
                         && let Ok(runs) = file.runs(
@@ -146,6 +156,7 @@ pub(crate) fn check(s: &mut Session) -> Result<CheckReport> {
                 problems.push(format!("inode {number}: {links} links, {count} names"));
             }
         }
+        problems.extend(super::xattr::judge_blocks(ctx, &attr_owners));
         let _ = (FT_DIR, incompat::EXTENTS);
         Ok((problems, checked))
     })?;

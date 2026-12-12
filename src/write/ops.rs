@@ -57,10 +57,10 @@ const MAX_DEPTH: usize = 4096;
 
 const MTIME: (usize, usize) = (0x10, 0x88);
 const ATIME: (usize, usize) = (8, 0x8C);
-const CTIME: (usize, usize) = (0xC, 0x84);
+pub(super) const CTIME: (usize, usize) = (0xC, 0x84);
 const CRTIME: (usize, usize) = (0x90, 0x94);
 
-fn refuse(reason: &'static str) -> Error {
+pub(super) fn refuse(reason: &'static str) -> Error {
     Error::InvalidName {
         reason: reason.into(),
     }
@@ -123,7 +123,7 @@ fn stamp(ino: &mut WInode, dates: &Dates) -> Result<()> {
     Ok(())
 }
 
-fn not_locked(ino: &WInode) -> Result<()> {
+pub(super) fn not_locked(ino: &WInode) -> Result<()> {
     if ino.flags() & LOCKED != 0 {
         return Err(Error::ReadOnly {
             reason: "it is marked immutable or append-only".into(),

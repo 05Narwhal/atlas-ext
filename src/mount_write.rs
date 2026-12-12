@@ -359,6 +359,7 @@ impl FileSystemWrite for ExtWrite {
         let mut support = WriteSupport::all();
         support.unix = Allowed::Yes;
         support.links = Allowed::Yes;
+        support.streams = Allowed::Yes;
         if node.0 == u64::from(ROOT) {
             let no = Allowed::No("the top folder cannot be changed".into());
             support.rename = no.clone();
@@ -509,6 +510,50 @@ impl FileSystemWrite for ExtWrite {
             let folder = Folder::open(ctx, dir)?;
             folder.check_vacant(ctx, bytes)
         })
+    }
+
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let number = Self::dir_number(node)?;
+        // The name and the size are judged before a byte is read: a value
+        // that fits no block, or a name that is not kept, reads nothing.
+        crate::write::xattr::split(name)?;
+        let room = self.target.len().min(1 << 20);
+        let most = u64::try_from(crate::write::xattr::MAX_VALUE).unwrap_or(0);
+        if len > most || len > room {
+            return Err(Error::NoSpace {
+                needed: len,
+                free: most.min(room),
+                what: "attribute block full",
+            });
+        }
+        let mut value = vec![0u8; crate::bytes::to_usize(len)?];
+        data.read_exact(&mut value).map_err(|e| {
+            Error::io(
+                atlas_fs_core::error::IoContext::Read {
+                    offset: 0,
+                    len: value.len() as u64,
+                },
+                e,
+            )
+        })?;
+        if progress(len).is_break() {
+            return Err(Error::Cancelled);
+        }
+        let at = now();
+        self.change(|s| crate::write::xattr::set(s, number, name, &value, at))
+    }
+
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        let number = Self::dir_number(node)?;
+        let at = now();
+        self.change(|s| crate::write::xattr::remove(s, number, name, at))
     }
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {

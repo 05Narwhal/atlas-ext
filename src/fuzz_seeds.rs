@@ -121,6 +121,48 @@ fn write_crate_fuzz_seeds() {
         )
         .expect("write seed");
     }
+    // Volumes whose files carry attributes in the inode and in a block, written by our own writer.
+    for name in ["inl", "j1", "j4k"] {
+        let target = Arc::new(atlas_fs_core::io::block::MemTarget::new(
+            crate::test_image::fixture(name),
+        ));
+        {
+            let fs = crate::mount_writable(
+                Arc::clone(&target) as Arc<dyn atlas_fs_core::io::block::BlockTarget>,
+                crate::WriteOptions::default(),
+            )
+            .expect("mount for writing");
+            let w = fs.writer().expect("writer");
+            let file = w
+                .create_file(
+                    fs.root(),
+                    "attributes",
+                    &mut std::io::Cursor::new(vec![7u8; 100]),
+                    100,
+                    &atlas_fs_core::fs::NewTimes::default(),
+                    &mut |_| std::ops::ControlFlow::Continue(()),
+                )
+                .expect("create");
+            for (attr, len) in [
+                ("user.a", 5usize),
+                ("security.selinux", 40),
+                ("user.big", 600),
+                ("trusted.t", 90),
+            ] {
+                w.write_xattr(
+                    file,
+                    attr,
+                    &mut std::io::Cursor::new(vec![9u8; len]),
+                    len as u64,
+                    &mut |_| std::ops::ControlFlow::Continue(()),
+                )
+                .expect("attribute");
+            }
+            w.close().expect("close");
+        }
+        std::fs::write(root.join(format!("writer-xattr-{name}")), target.snapshot())
+            .expect("write seed");
+    }
     // Volumes with a hashed folder, for the folder writer.
     for name in ["ind", "plain", "nft", "cf", "inl", "k4"] {
         let image = crate::test_image::fixture(name);

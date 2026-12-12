@@ -329,12 +329,20 @@ impl WInode {
             | (u64::from(le16(&self.raw, 0x76).unwrap_or(0)) << 32)
     }
 
-    /// Names `block` as the block of external attributes (tests only).
-    #[cfg(test)]
-    pub fn set_acl_block_for_test(&mut self, block: u64) -> Result<()> {
+    /// Names `block` as the block of external attributes.
+    pub fn set_acl_block(&mut self, block: u64) -> Result<()> {
+        if block >> 48 != 0 {
+            return Err(invalid("i_file_acl", block));
+        }
         let [a, b, c, d, e, f, ..] = block.to_le_bytes();
         self.put32(0x68, u32::from_le_bytes([a, b, c, d]))?;
         self.put16(0x76, u16::from_le_bytes([e, f]))
+    }
+
+    /// As [`Self::set_acl_block`], for the tests.
+    #[cfg(test)]
+    pub fn set_acl_block_for_test(&mut self, block: u64) -> Result<()> {
+        self.set_acl_block(block)
     }
 
     /// Forgets the block of external attributes.

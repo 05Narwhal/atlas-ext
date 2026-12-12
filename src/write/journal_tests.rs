@@ -402,6 +402,67 @@ fn o_move(name: &'static str, into: &'static str) -> Step {
 }
 
 /// A second name `to` in the root for `name`.
+/// Sets the attribute `attr` of `name` to `len` bytes of a pattern.
+fn o_setx(name: &'static str, attr: &'static str, len: usize) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        super::xattr::set(s, n, attr, &pattern(len, 5), now())
+    })
+}
+
+/// Sets an access ACL (owner, a user, group, mask, other) on `name`.
+fn o_acl(name: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        let mut v = vec![1, 0, 0, 0];
+        for (tag, perm, id) in [
+            (1u16, 6u16, None),
+            (2, 6, Some(1000u32)),
+            (4, 4, None),
+            (0x10, 6, None),
+            (0x20, 4, None),
+        ] {
+            v.extend(tag.to_le_bytes());
+            v.extend(perm.to_le_bytes());
+            if let Some(id) = id {
+                v.extend(id.to_le_bytes());
+            }
+        }
+        super::xattr::set(s, n, "system.posix_acl_access", &v, now())
+    })
+}
+
+fn o_rmx(name: &'static str, attr: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let n = inode_of(s, ROOT, name)?;
+        super::xattr::remove(s, n, attr, now())
+    })
+}
+
+/// Makes `sharer` name the attribute block of `owner`, as the kernel does for
+/// equal contents: the owner count goes to two.
+fn o_share(owner: &'static str, sharer: &'static str) -> Step {
+    Box::new(move |s: &mut Session| {
+        let a = inode_of(s, ROOT, owner)?;
+        let b = inode_of(s, ROOT, sharer)?;
+        s.run(|ctx, _| {
+            let at = WInode::load(ctx.vol, ctx.txn, a)?.acl_block();
+            let mut raw = ctx.txn.read(ctx.vol, at)?.to_vec();
+            raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+            if ctx.vol.sb.metadata_csum() {
+                let sum = super::xattr::sum_for_test(ctx.vol.sb.csum_seed, at, &raw);
+                raw[16..20].copy_from_slice(&sum.to_le_bytes());
+            }
+            ctx.txn.put(ctx.vol, at, raw)?;
+            let mut ino = WInode::load(ctx.vol, ctx.txn, b)?;
+            ino.set_acl_block(at)?;
+            let more = ino.sectors().saturating_add(super::xattr::unit(ctx));
+            ino.set_sectors(ctx.vol, more)?;
+            ino.store(ctx.vol, ctx.txn)
+        })
+    })
+}
+
 fn o_link(name: &'static str, to: &'static str) -> Step {
     Box::new(move |s: &mut Session| {
         let n = inode_of(s, ROOT, name)?;
@@ -637,6 +698,58 @@ fn operations() -> Vec<Op> {
             vec![o_remove_small("f", 7)],
         ),
         op(
+            "ops: a short attribute",
+            vec![make_file(ROOT, "f", 100, 40)],
+            vec![o_setx("f", "user.short", 20)],
+        ),
+        op(
+            "ops: a long attribute takes a block",
+            vec![make_file(ROOT, "f", 100, 41)],
+            vec![o_setx("f", "user.long", 700)],
+        ),
+        op(
+            "ops: an access ACL",
+            vec![make_file(ROOT, "f", 100, 42)],
+            vec![o_acl("f")],
+        ),
+        op(
+            "ops: a block's attribute grows and another is added",
+            vec![
+                make_file(ROOT, "f", 100, 43),
+                o_setx("f", "user.long", 300),
+                o_setx("f", "user.other", 200),
+            ],
+            vec![
+                o_setx("f", "user.long", 500),
+                o_setx("f", "user.third", 100),
+            ],
+        ),
+        op(
+            "ops: the last attribute of a block goes",
+            vec![make_file(ROOT, "f", 100, 44), o_setx("f", "user.long", 700)],
+            vec![o_rmx("f", "user.long")],
+        ),
+        op(
+            "ops: a shared block is copied",
+            vec![
+                make_file(ROOT, "xa", 100, 45),
+                make_file(ROOT, "xb", 100, 46),
+                o_setx("xa", "user.long", 600),
+                o_share("xa", "xb"),
+            ],
+            vec![o_setx("xb", "user.other", 30)],
+        ),
+        op(
+            "ops: a sharer loses its only attribute",
+            vec![
+                make_file(ROOT, "xa", 100, 47),
+                make_file(ROOT, "xb", 100, 48),
+                o_setx("xa", "user.long", 600),
+                o_share("xa", "xb"),
+            ],
+            vec![o_rmx("xb", "user.long")],
+        ),
+        op(
             "a folder that grows an index",
             vec![],
             vec![many_files(180)],
@@ -658,6 +771,10 @@ fn operations() -> Vec<Op> {
                 torn
             })];
         }
+    }
+    // `ATLAS_EXT_CUT_ONLY=<text>` keeps the operations whose name has that text (a quick run of new kinds).
+    if let Ok(only) = std::env::var("ATLAS_EXT_CUT_ONLY") {
+        all.retain(|o| only.split(',').any(|p| o.name.contains(p)));
     }
     all
 }

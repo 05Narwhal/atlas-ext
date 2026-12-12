@@ -542,7 +542,7 @@ pub fn fuzz_ops(data: &[u8]) {
             }
         };
         let mut bytes = Cursor::new(vec![op | 1; usize::try_from(len).unwrap_or(0)]);
-        let done = match op % 8 {
+        let done = match op % 10 {
             0 => ops::make_file(
                 &mut s,
                 ops::ROOT,
@@ -610,6 +610,42 @@ pub fn fuzz_ops(data: &[u8]) {
                 Some(&n) => ops::link(&mut s, n, ops::ROOT, format!("l{}", b % 16).as_bytes(), now),
                 None => Ok(()),
             },
+            8 => match names.get(&(a % 16)) {
+                // An attribute of a size from nothing to a block and more.
+                Some(&n) => {
+                    const ATTRS: [&str; 7] = [
+                        "user.a",
+                        "user.bb",
+                        "security.s",
+                        "trusted.t",
+                        "user.a-longer-name-0123456789",
+                        "user.zz",
+                        "system.posix_acl_access",
+                    ];
+                    let attr = ATTRS
+                        .get(usize::from(b) % ATTRS.len())
+                        .copied()
+                        .unwrap_or("user.a");
+                    let value: Vec<u8> = if attr.starts_with("system.") {
+                        vec![1, 0, 0, 0, 1, 0, 6, 0, 4, 0, 4, 0, 0x20, 0, 4, 0]
+                    } else {
+                        vec![c | 1; usize::from(c) * 9]
+                    };
+                    super::xattr::set(&mut s, n, attr, &value, now)
+                }
+                None => Ok(()),
+            },
+            9 => match names.get(&(a % 16)) {
+                Some(&n) => {
+                    const ATTRS: [&str; 4] = ["user.a", "user.bb", "security.s", "trusted.t"];
+                    let attr = ATTRS
+                        .get(usize::from(b) % ATTRS.len())
+                        .copied()
+                        .unwrap_or("user.a");
+                    super::xattr::remove(&mut s, n, attr, now)
+                }
+                None => Ok(()),
+            },
             _ => {
                 let target: Vec<u8> = (0..usize::from(b) % 120 + 1)
                     .map(|k| b'a' + (k % 26) as u8)
@@ -630,5 +666,6 @@ pub fn fuzz_ops(data: &[u8]) {
     }
     let _ = s.alloc.check_allocation(&s.vol);
     let _ = s.run(|ctx, _| super::quota::verify(ctx));
+    let _ = super::check::check(&mut s);
     let _ = s.close();
 }
