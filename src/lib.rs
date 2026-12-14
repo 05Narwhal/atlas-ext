@@ -77,8 +77,6 @@ use atlas_fs_core::fs::{
 use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 
 mod bytes;
-mod casefold;
-mod casefold_table;
 mod crc;
 mod dir;
 mod hash;

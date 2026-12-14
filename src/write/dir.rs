@@ -19,7 +19,7 @@ use super::Ctx;
 use super::file::File;
 use super::inode::WInode;
 use crate::bytes::{bad_sum, invalid, le16, le32, other, slice, to_usize, u8_at};
-use crate::casefold::fold;
+use atlas_casefold::fold;
 use crate::crc::crc32c;
 use crate::hash;
 use crate::inode::flags;

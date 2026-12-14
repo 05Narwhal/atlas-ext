@@ -251,7 +251,7 @@ fn damaged_metadata_never_panics() {
     }
 }
 
-use crate::casefold::fold;
+use atlas_casefold::fold;
 use crate::hash;
 use crate::test_image::{FIXTURES, fixture, pattern};
 
