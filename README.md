@@ -2,6 +2,8 @@
 
 Read ext2, ext3 and ext4 volumes in pure Rust, with no kernel driver, no mounting and no `unsafe`. Part of the [Disk Atlas](https://disk-atlas.julianloy.com/docs) family; it implements the `FileSystem` trait of `atlas-fs-core`.
 
+## Quick start
+
 ```rust,no_run
 use std::sync::Arc;
 use atlas_fs_core::fs::FileSystem;
