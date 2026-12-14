@@ -18,7 +18,7 @@ authors = ["Julian A. Loy"]
 test-util = ["dep:zstd"]
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # The name fold of casefold folders, shared with atlas-f2fs.
 atlas-casefold = { version = "26.1.0-a", path = "../atlas-casefold" }
 # The packed test images (`test-util` only).
@@ -29,7 +29,7 @@ zstd = { version = "0.14", default-features = false, optional = true }
 sha2 = "0.10"
 zstd = { version = "0.14", default-features = false }
 # The crash-cut kit (`CutDevice`, `run_crash_cuts`).
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
 
 [lints.rust]
 unsafe_code = "forbid"
