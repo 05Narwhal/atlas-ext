@@ -19,11 +19,11 @@ use super::Ctx;
 use super::file::File;
 use super::inode::WInode;
 use crate::bytes::{bad_sum, invalid, le16, le32, other, slice, to_usize, u8_at};
-use atlas_casefold::fold;
 use crate::crc::crc32c;
 use crate::hash;
 use crate::inode::flags;
 use crate::sb::{compat, incompat, ro_compat};
+use atlas_casefold::fold;
 
 /// The file-type byte of a folder entry that names a folder.
 pub(crate) const FT_DIR: u8 = 2;

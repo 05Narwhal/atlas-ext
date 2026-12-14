@@ -251,9 +251,9 @@ fn damaged_metadata_never_panics() {
     }
 }
 
-use atlas_casefold::fold;
 use crate::hash;
 use crate::test_image::{FIXTURES, fixture, pattern};
+use atlas_casefold::fold;
 
 fn open_fixture(name: &str) -> Ext {
     mount(Arc::new(MemSource::new(fixture(name)))).expect(name)
