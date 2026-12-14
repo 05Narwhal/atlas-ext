@@ -43,6 +43,15 @@ The allocator is checked with `examples/alloc_probe.rs` (feature `test-util`) on
 
 The folder writer (`examples/dir_probe.rs`, feature `test-util`; crate-private until the operations land) is checked on images made by `mke2fs -d` and `e2fsck -fyD`: ext4 with 1 KiB and 4 KiB blocks, without `metadata_csum`, ext2, ext3, `inline_data`, without `filetype`, `bigalloc` (64 KiB and 8 KiB clusters), the `tea`, `legacy` and unsigned hash versions, `large_dir`, and a folder filled until it is full. After thousands of creates and removals (names of 1 to 240 bytes, folders made inside folders), `e2fsck -fn` finds nothing, not even its "could be optimised" hints, and a Linux kernel that mounts the result finds every name. A kernel also writes into the changed folders (creates, removes, a new subfolder) with a clean `e2fsck` afterwards. Casefold folders were checked against a kernel with `CONFIG_UNICODE` (Kali's stock kernel in QEMU): it reads our folder, finds each name in another case, refuses a second name that folds equal, and writes into it.
 
+## Install
+
+```toml
+[dependencies]
+atlas-ext = "26.1.0-a"
+```
+
+Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
+
 ## Licence
 
 GPL-3.0-or-later. The case folding table lives in `atlas-casefold`; it is generated from the Unicode data files, Copyright (c) Unicode, Inc., under the Unicode License.
